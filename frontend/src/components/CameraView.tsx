@@ -18,6 +18,7 @@ interface CameraViewProps {
     height: number
   ) => void;
   onCanvasClick?: () => void;
+  children?: React.ReactNode;
 }
 
 export default function CameraView({
@@ -28,6 +29,7 @@ export default function CameraView({
   onFrame,
   renderHud,
   onCanvasClick,
+  children,
 }: CameraViewProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -172,6 +174,9 @@ export default function CameraView({
               fpsCountRef.current = 0;
               fpsLastSampleRef.current = now;
             }
+          } else {
+            latestPoseStateRef.current = null;
+            onFrameRef.current?.(null);
           }
 
           const currentPose = state ?? latestPoseStateRef.current;
@@ -183,7 +188,11 @@ export default function CameraView({
           ctx.save();
           ctx.translate(canvas.width, 0);
           ctx.scale(-1, 1);
-          if (currentPose?.normalizedLandmarks) {
+          if (
+            currentPose &&
+            (currentPose.leftVisible || currentPose.rightVisible) &&
+            currentPose.normalizedLandmarks
+          ) {
             drawSkeleton(
               ctx,
               currentPose.normalizedLandmarks,
@@ -301,6 +310,9 @@ export default function CameraView({
             : "MediaPipe 3D GPU"
           : "Loading Model..."}
       </div>
+
+      {/* Foreground overlays such as HUD text on the left */}
+      {children}
     </div>
   );
 }

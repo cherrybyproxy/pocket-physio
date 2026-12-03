@@ -4,7 +4,7 @@
 
 import { useState, useRef, useCallback, useEffect } from "react";
 import { PoseEngine, type PoseState } from "../engine/poseEngine";
-import { KinematicsTracker } from "../engine/kinematicsTracker";
+import { KinematicsTracker, type TrackingFeedback } from "../engine/kinematicsTracker";
 import CameraView from "./CameraView";
 import SessionSummary from "./SessionSummary";
 import ShortcutsModal from "./ShortcutsModal";
@@ -28,6 +28,24 @@ type CalibState =
   | "tracking_mode_select"
   | "tracking"
   | "session_end";
+
+function getPercentile(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  const index = (p / 100) * (sorted.length - 1);
+  const lower = Math.floor(index);
+  const upper = Math.ceil(index);
+  const weight = index - lower;
+  return sorted[lower] * (1 - weight) + sorted[upper] * weight;
+}
+
+function getMedian(arr: number[]): number {
+  if (arr.length === 0) return 0;
+  const sorted = [...arr].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 !== 0
+    ? sorted[mid]
+    : (sorted[mid - 1] + sorted[mid]) / 2;
+}
 
 const CALIB_DELAY = 5; // seconds
 
@@ -157,6 +175,13 @@ export default function CalibrationFlow({
   const maxL = useRef<number | null>(null);
   const minR = useRef<number | null>(null);
   const maxR = useRef<number | null>(null);
+  const autoAnglesL = useRef<number[]>([]);
+  const autoAnglesR = useRef<number[]>([]);
+  const manualAnglesL = useRef<number[]>([]);
+  const manualAnglesR = useRef<number[]>([]);
+  const lastConfidentManualL = useRef<number | null>(null);
+  const lastConfidentManualR = useRef<number | null>(null);
+  const feedbackRef = useRef<TrackingFeedback | null>(null);
   const countdownStart = useRef<number>(0);
   const selectedCalibSide = useRef<"left" | "right" | "both">("both");
 
@@ -172,6 +197,13 @@ export default function CalibrationFlow({
     handleCloseShortcuts();
     setShowRecalibrateModal(false);
     minL.current = maxL.current = minR.current = maxR.current = null;
+    autoAnglesL.current = [];
+    autoAnglesR.current = [];
+    manualAnglesL.current = [];
+    manualAnglesR.current = [];
+    lastConfidentManualL.current = null;
+    lastConfidentManualR.current = null;
+    feedbackRef.current = null;
     engineRef.current.resetFilters();
     sessionMaxLean.current = 0;
     sessionMaxLoad.current = 0;
@@ -184,11 +216,18 @@ export default function CalibrationFlow({
     setState("mode_select");
   }, [handleCloseShortcuts]);
 
-  // start auto calibration flow
+  // start auto calibration flow — automatically measures both legs
   const startAutoCalib = useCallback(() => {
     handleCloseShortcuts();
     countdownStart.current = performance.now();
     minL.current = maxL.current = minR.current = maxR.current = null;
+    autoAnglesL.current = [];
+    autoAnglesR.current = [];
+    manualAnglesL.current = [];
+    manualAnglesR.current = [];
+    lastConfidentManualL.current = null;
+    lastConfidentManualR.current = null;
+    feedbackRef.current = null;
     engineRef.current.resetFilters();
     engineRef.current.alpha = 0.6; // faster response during calibration
     setState("auto_calibrate_countdown");
@@ -198,6 +237,13 @@ export default function CalibrationFlow({
   const startManualCalib = useCallback(() => {
     handleCloseShortcuts();
     minL.current = maxL.current = minR.current = maxR.current = null;
+    autoAnglesL.current = [];
+    autoAnglesR.current = [];
+    manualAnglesL.current = [];
+    manualAnglesR.current = [];
+    lastConfidentManualL.current = null;
+    lastConfidentManualR.current = null;
+    feedbackRef.current = null;
     engineRef.current.resetFilters();
     setState("side_select");
   }, [handleCloseShortcuts]);
@@ -206,6 +252,13 @@ export default function CalibrationFlow({
   const handleSideChosen = useCallback((side: "left" | "right" | "both") => {
     selectedCalibSide.current = side;
     minL.current = maxL.current = minR.current = maxR.current = null;
+    autoAnglesL.current = [];
+    autoAnglesR.current = [];
+    manualAnglesL.current = [];
+    manualAnglesR.current = [];
+    lastConfidentManualL.current = null;
+    lastConfidentManualR.current = null;
+    feedbackRef.current = null;
     engineRef.current.resetFilters();
 
     if (side === "left") {
@@ -263,7 +316,6 @@ export default function CalibrationFlow({
 
   // advance / lock step handler (shared by click, on-screen button, and keyboard)
   const handleLockOrAdvance = useCallback(() => {
-    const pose = latestPoseRef.current;
     const engine = engineRef.current;
     const tracker = trackerRef.current;
 
@@ -278,30 +330,40 @@ export default function CalibrationFlow({
       ) {
         return;
       }
-      const lMin = minL.current;
-      const lMax = maxL.current;
-      const rMin = minR.current;
-      const rMax = maxR.current;
 
-      const romL = lMax - lMin;
-      const romR = rMax - rMin;
+      const romL = maxL.current - minL.current;
+      const romR = maxR.current - minR.current;
       engine.injuredSide = romL < romR ? "left" : "right";
       engine.alpha = 0.25;
       engine.resetFilters();
 
-      const injMin = engine.injuredSide === "left" ? lMin : rMin;
-      const injMax = engine.injuredSide === "left" ? lMax : rMax;
+      const injMin = engine.injuredSide === "left" ? minL.current : minR.current;
+      const injMax = engine.injuredSide === "left" ? maxL.current : maxR.current;
+
       tracker.injuredSide = engine.injuredSide;
       tracker.updateLimits(injMin, injMax);
       sessionMaxLean.current = 0;
+      sessionMaxLoad.current = 0;
       setState("tracking_mode_select");
     } else if (state === "manual_min_l") {
-      if (!pose || !pose.leftVisible || isNaN(pose.leftKneeAngle)) return;
-      minL.current = pose.leftKneeAngle;
+      const angle =
+        manualAnglesL.current.length >= 8
+          ? getMedian(manualAnglesL.current)
+          : lastConfidentManualL.current;
+      if (angle === null) return;
+      minL.current = angle;
+      manualAnglesL.current = [];
+      lastConfidentManualL.current = null;
       setState("manual_max_l");
     } else if (state === "manual_max_l") {
-      if (!pose || !pose.leftVisible || isNaN(pose.leftKneeAngle)) return;
-      maxL.current = pose.leftKneeAngle;
+      const angle =
+        manualAnglesL.current.length >= 8
+          ? getMedian(manualAnglesL.current)
+          : lastConfidentManualL.current;
+      if (angle === null) return;
+      maxL.current = angle;
+      manualAnglesL.current = [];
+      lastConfidentManualL.current = null;
 
       if (selectedCalibSide.current === "left") {
         if (minL.current === null || maxL.current === null) return;
@@ -311,17 +373,30 @@ export default function CalibrationFlow({
         tracker.injuredSide = "left";
         tracker.updateLimits(minL.current, maxL.current);
         sessionMaxLean.current = 0;
+        sessionMaxLoad.current = 0;
         setState("tracking_mode_select");
       } else {
         setState("manual_min_r");
       }
     } else if (state === "manual_min_r") {
-      if (!pose || !pose.rightVisible || isNaN(pose.rightKneeAngle)) return;
-      minR.current = pose.rightKneeAngle;
+      const angle =
+        manualAnglesR.current.length >= 8
+          ? getMedian(manualAnglesR.current)
+          : lastConfidentManualR.current;
+      if (angle === null) return;
+      minR.current = angle;
+      manualAnglesR.current = [];
+      lastConfidentManualR.current = null;
       setState("manual_max_r");
     } else if (state === "manual_max_r") {
-      if (!pose || !pose.rightVisible || isNaN(pose.rightKneeAngle)) return;
-      maxR.current = pose.rightKneeAngle;
+      const angle =
+        manualAnglesR.current.length >= 8
+          ? getMedian(manualAnglesR.current)
+          : lastConfidentManualR.current;
+      if (angle === null) return;
+      maxR.current = angle;
+      manualAnglesR.current = [];
+      lastConfidentManualR.current = null;
 
       if (selectedCalibSide.current === "right") {
         if (minR.current === null || maxR.current === null) return;
@@ -331,6 +406,7 @@ export default function CalibrationFlow({
         tracker.injuredSide = "right";
         tracker.updateLimits(minR.current, maxR.current);
         sessionMaxLean.current = 0;
+        sessionMaxLoad.current = 0;
         setState("tracking_mode_select");
       } else {
         if (
@@ -353,6 +429,7 @@ export default function CalibrationFlow({
         tracker.injuredSide = engine.injuredSide;
         tracker.updateLimits(injMin, injMax);
         sessionMaxLean.current = 0;
+        sessionMaxLoad.current = 0;
         setState("tracking_mode_select");
       }
     } else if (state === "tracking_mode_select") {
@@ -491,7 +568,7 @@ export default function CalibrationFlow({
     return () => window.removeEventListener("keydown", handleKey);
   }, [state, showPlannedModal, showRecalibrateModal, startAutoCalib, startManualCalib, handleSideChosen, handleLockOrAdvance, resetSession]);
 
-  // per-frame callback: update calibration accumulators during auto-calibrate
+  // per-frame callback: update calibration accumulators and run tracking evaluation
   const onFrame = useCallback(
     (pose: PoseState | null) => {
       latestPoseRef.current = pose;
@@ -506,23 +583,102 @@ export default function CalibrationFlow({
 
       if (state === "auto_calibrate" && pose) {
         if (pose.leftVisible && !isNaN(pose.leftKneeAngle)) {
-          const l = pose.leftKneeAngle;
-          minL.current = minL.current === null ? l : Math.min(minL.current, l);
-          maxL.current = maxL.current === null ? l : Math.max(maxL.current, l);
+          autoAnglesL.current.push(pose.leftKneeAngle);
+          if (autoAnglesL.current.length > 900) {
+            autoAnglesL.current.shift();
+          }
+          const sorted = [...autoAnglesL.current].sort((a, b) => a - b);
+          minL.current = getPercentile(sorted, 3);
+          maxL.current = getPercentile(sorted, 97);
         }
         if (pose.rightVisible && !isNaN(pose.rightKneeAngle)) {
-          const r = pose.rightKneeAngle;
-          minR.current = minR.current === null ? r : Math.min(minR.current, r);
-          maxR.current = maxR.current === null ? r : Math.max(maxR.current, r);
+          autoAnglesR.current.push(pose.rightKneeAngle);
+          if (autoAnglesR.current.length > 900) {
+            autoAnglesR.current.shift();
+          }
+          const sorted = [...autoAnglesR.current].sort((a, b) => a - b);
+          minR.current = getPercentile(sorted, 3);
+          maxR.current = getPercentile(sorted, 97);
         }
       }
 
-      // track max lean during session
-      if (state === "tracking" && pose) {
-        sessionMaxLean.current = Math.max(sessionMaxLean.current, pose.bodyLean);
+      if (state.startsWith("manual_")) {
+        const calibratingLeft =
+          state === "manual_min_l" || state === "manual_max_l";
+        const calibratingRight =
+          state === "manual_min_r" || state === "manual_max_r";
+
+        if (calibratingLeft && pose && pose.leftVisible && !isNaN(pose.leftKneeAngle)) {
+          lastConfidentManualL.current = pose.leftKneeAngle;
+          manualAnglesL.current.push(pose.leftKneeAngle);
+          if (manualAnglesL.current.length > 10) {
+            manualAnglesL.current.shift();
+          }
+        } else if (calibratingLeft) {
+          manualAnglesL.current = [];
+        }
+
+        if (calibratingRight && pose && pose.rightVisible && !isNaN(pose.rightKneeAngle)) {
+          lastConfidentManualR.current = pose.rightKneeAngle;
+          manualAnglesR.current.push(pose.rightKneeAngle);
+          if (manualAnglesR.current.length > 10) {
+            manualAnglesR.current.shift();
+          }
+        } else if (calibratingRight) {
+          manualAnglesR.current = [];
+        }
+      }
+
+      if (state === "tracking") {
+        const tracker = trackerRef.current;
+        if (pose === null || !pose.trackingOk) {
+          tracker.onTrackingLost();
+          feedbackRef.current = null;
+        } else {
+          const fb = tracker.evaluate(pose);
+          feedbackRef.current = fb;
+
+          if (trackingMode === "watcher") {
+            hasWatchingDataRef.current = true;
+            if (pose.torsoVisible) {
+              sessionMaxLean.current = Math.max(sessionMaxLean.current, Math.round(fb.leanDeg));
+              sessionMaxLoad.current = Math.max(sessionMaxLoad.current, Math.round(fb.injuredLoad));
+            }
+          } else {
+            hasTrainingDataRef.current = true;
+            if (trainerSubMode === "planned") {
+              const flexDone = fb.flexRepCount >= plannedTargetReps;
+              const extDone = fb.extRepCount >= plannedTargetReps;
+              const isComplete = flexDone && extDone;
+
+              if (isComplete) {
+                tracker.allowedMovement = "both";
+                if (!completionTriggeredRef.current) {
+                  completionTriggeredRef.current = true;
+                  setIsTrainingCompleteModal(true);
+                  setShowPlannedModal(true);
+                }
+              } else if (plannedPattern === "sequential") {
+                if (!flexDone) {
+                  tracker.allowedMovement = "flexion";
+                } else if (!extDone) {
+                  tracker.allowedMovement = "extension";
+                }
+              } else {
+                if (fb.flexRepCount <= fb.extRepCount) {
+                  tracker.allowedMovement = "flexion";
+                } else {
+                  tracker.allowedMovement = "extension";
+                }
+              }
+            } else {
+              tracker.allowedMovement = "both";
+            }
+          }
+        }
       }
     },
-    [state]
+    [state, trackingMode, trainerSubMode, plannedTargetReps, plannedPattern]
   );
 
   // hud renderer — draws text on the canvas overlay based on current state.
@@ -534,14 +690,19 @@ export default function CalibrationFlow({
       height: number
     ) => {
       const anglesValid = pose !== null;
-      // scale hud dynamically relative to reference 720p height so text never blows up
-      const hudScale = Math.min(height / 720, _width / 1280);
-      const fontSize = Math.max(14, Math.round(26 * hudScale));
-      const lineGap = Math.round(fontSize * 1.35);
-      let y = Math.round(20 * hudScale);
+      // account for letterboxing/pillarboxing caused by object-fit: cover on 16:9 container
+      const cropTop = Math.max(0, (height - _width * (9 / 16)) / 2);
+      const cropLeft = Math.max(0, (_width - height * (16 / 9)) / 2);
+      const visibleW = _width - 2 * cropLeft;
+      const visibleH = height - 2 * cropTop;
 
-      const leftX = Math.round(24 * hudScale);
-      const rightX = Math.round(_width / 2 + 24 * hudScale);
+      const hudScale = Math.min(visibleH / 720, visibleW / 1280);
+      const fontSize = Math.max(15, Math.round(24 * hudScale));
+      const lineGap = Math.round(fontSize * 1.35);
+
+      // Safe top-left origin: always on the left, never clipped off-screen
+      const leftX = Math.round(cropLeft + 24 * hudScale);
+      let y = Math.round(cropTop + 24 * hudScale);
 
       if (state === "mode_select") {
         // Presented in welcome pop-up modal; no canvas HUD text needed
@@ -580,8 +741,8 @@ export default function CalibrationFlow({
         y += lineGap;
 
         const lLine1 = leftValid
-          ? `LEFT: curr: ${Math.round(pose.leftKneeAngle)}°`
-          : "LEFT: curr: --°";
+          ? `LEFT:  curr: ${Math.round(pose.leftKneeAngle)}°`
+          : "LEFT:  curr: --°";
         const lLine2 = leftValid
           ? minL.current !== null
             ? `rom: ${Math.round(maxL.current! - minL.current)}° (min ${Math.round(minL.current)}° | max ${Math.round(maxL.current!)}°)`
@@ -597,19 +758,10 @@ export default function CalibrationFlow({
             : "move through ROM"
           : "";
 
-        // Left leg stats on left side of screen
-        drawHudText(ctx, lLine1, leftX, y, "#AC3834", fontSize);
-        if (lLine2) {
-          drawHudText(ctx, lLine2, leftX, y + lineGap, "#AC3834", fontSize);
-        }
-
-        // Right leg stats on right side of screen (no divider line)
-        drawHudText(ctx, rLine1, rightX, y, "#4292C6", fontSize);
-        if (rLine2) {
-          drawHudText(ctx, rLine2, rightX, y + lineGap, "#4292C6", fontSize);
-        }
-
-        y += lineGap * 2;
+        drawHudText(ctx, lLine1 + (lLine2 ? ` | ${lLine2}` : ""), leftX, y, "#AC3834", fontSize);
+        y += lineGap;
+        drawHudText(ctx, rLine1 + (rLine2 ? ` | ${rLine2}` : ""), leftX, y, "#4292C6", fontSize);
+        y += lineGap;
       } else if (state === "manual_min_l") {
         const leftValid = anglesValid && pose.leftVisible && !isNaN(pose.leftKneeAngle);
         const instruction = leftValid
@@ -702,7 +854,7 @@ export default function CalibrationFlow({
         drawHudText(
           ctx,
           "Calibration Complete! Select Tracking Mode:",
-          24,
+          leftX,
           y,
           "#89429b",
           fontSize
@@ -710,8 +862,8 @@ export default function CalibrationFlow({
         y += lineGap;
         drawHudText(
           ctx,
-          "Movement Watcher (Monitors Trunk Lean & Weight Offloading)",
-          24,
+          "Movement Watcher (Monitors Trunk Lean & Weight Offloading) [W]",
+          leftX,
           y,
           "#ffffff",
           fontSize
@@ -719,8 +871,8 @@ export default function CalibrationFlow({
         y += lineGap;
         drawHudText(
           ctx,
-          "Movement Trainer (Target ROM Arcs, Reps & Holds)",
-          24,
+          "Movement Trainer (Target ROM Arcs, Reps & Holds) [T]",
+          leftX,
           y,
           "#ffffff",
           fontSize
@@ -742,24 +894,14 @@ export default function CalibrationFlow({
         );
         y += lineGap;
 
-        const injVisible = anglesValid
-          ? tracker.injuredSide === "left"
-            ? pose.leftVisible
-            : pose.rightVisible
-          : false;
+        const fb = feedbackRef.current;
 
-        if (anglesValid && injVisible) {
-          const fb = tracker.evaluate(pose);
-
+        if (anglesValid && fb && pose) {
           const romPct = fb.rom > 0
             ? Math.max(0, Math.min(100, Math.round(((fb.currentAngle - fb.minAngle) / fb.rom) * 100)))
             : 0;
 
           if (trackingMode === "watcher") {
-            hasWatchingDataRef.current = true;
-            sessionMaxLean.current = Math.max(sessionMaxLean.current, Math.round(fb.leanDeg));
-            sessionMaxLoad.current = Math.max(sessionMaxLoad.current, Math.round(fb.injuredLoad));
-
             // Movement Watcher Mode: Posture safety, trunk lean, weight offloading
             const angleColor = fb.isViolated ? "#89429b" : sideColor;
             drawHudText(
@@ -771,18 +913,29 @@ export default function CalibrationFlow({
               fontSize
             );
             y += lineGap;
-            drawHudText(
-              ctx,
-              `load: ${fb.injuredLoad}% injured | ${fb.healthyLoad}% healthy`,
-              sideX,
-              y,
-              "#ffdd44",
-              fontSize
-            );
-            y += lineGap;
-            drawHudText(ctx, fb.leanText, sideX, y, fb.leanColor, fontSize);
+
+            if (pose.torsoVisible) {
+              drawHudText(
+                ctx,
+                `load: ${fb.injuredLoad}% injured | ${fb.healthyLoad}% healthy`,
+                sideX,
+                y,
+                "#ffdd44",
+                fontSize
+              );
+              y += lineGap;
+              drawHudText(ctx, fb.leanText, sideX, y, fb.leanColor, fontSize);
+            } else {
+              drawHudText(
+                ctx,
+                "Trunk lean & load need your torso in frame",
+                sideX,
+                y,
+                "#ffaa00",
+                fontSize
+              );
+            }
           } else {
-            hasTrainingDataRef.current = true;
             // Movement Trainer Mode: Target ROM Arc, Reps, Holds & Safety Disclaimer
             if (!fb.isSideAligned) {
               drawHudText(
@@ -816,29 +969,6 @@ export default function CalibrationFlow({
               const flexDone = fb.flexRepCount >= plannedTargetReps;
               const extDone = fb.extRepCount >= plannedTargetReps;
               const isComplete = flexDone && extDone;
-
-              // Configure allowed movement mode for tracker
-              if (isComplete) {
-                tracker.allowedMovement = "both";
-                if (!completionTriggeredRef.current) {
-                  completionTriggeredRef.current = true;
-                  setIsTrainingCompleteModal(true);
-                  setShowPlannedModal(true);
-                }
-              } else if (plannedPattern === "sequential") {
-                if (!flexDone) {
-                  tracker.allowedMovement = "flexion";
-                } else if (!extDone) {
-                  tracker.allowedMovement = "extension";
-                }
-              } else {
-                // Alternating mode: alternate flexion and extension
-                if (fb.flexRepCount <= fb.extRepCount) {
-                  tracker.allowedMovement = "flexion";
-                } else {
-                  tracker.allowedMovement = "extension";
-                }
-              }
 
               if (isComplete) {
                 drawHudText(
@@ -916,7 +1046,6 @@ export default function CalibrationFlow({
               }
             } else {
               // Freestyle Sub-Mode
-              tracker.allowedMovement = "both";
               drawHudText(
                 ctx,
                 `curr: ${Math.round(fb.currentAngle)}° (${romPct}% ROM) | flex reps: ${fb.flexRepCount ?? 0} | ext reps: ${fb.extRepCount ?? 0} | hold: ${fb.holdTime.toFixed(1)}s / ${fb.targetHoldDuration.toFixed(1)}s`,
@@ -931,7 +1060,7 @@ export default function CalibrationFlow({
         } else {
           drawHudText(
             ctx,
-            `Move ${tracker.injuredSide} leg completely into the frame.`,
+            `Can't see your ${tracker.injuredSide} leg clearly. Fit hip → toes in frame.`,
             sideX,
             y,
             "#ffffff",

@@ -30,7 +30,7 @@ export interface TrackingFeedback {
   flexRepCount: number; // completed knee bends
   extRepCount: number; // completed leg straightenings
   movementPhase: MovementPhase;
-  angularVelocity: number; // degrees per second (+ extending, - flexing)
+  angularVelocity: number; // degrees per second (+ flexing, - extending)
 
   // isometric hold metrics
   isHolding: boolean;
@@ -50,8 +50,8 @@ export class KinematicsTracker {
   repCount: number = 0;
   flexRepCount: number = 0;
   extRepCount: number = 0;
-  private flexLocked: boolean = false;
-  private extLocked: boolean = false;
+  private flexLocked: boolean = true;
+  private extLocked: boolean = true;
 
   // tempo & hold state
   private lastAngle: number | null = null;
@@ -65,6 +65,14 @@ export class KinematicsTracker {
   public targetHoldDuration: number = 1.0; // default 1 second hold goal per rep
   public allowedMovement: "both" | "flexion" | "extension" = "both";
 
+  onTrackingLost(): void {
+    this.holdStartTimestampMs = null;
+    this.currentHoldTime = 0;
+    this.lastAngle = null;
+    this.lastTimestampMs = null;
+    this.currentVelocity = 0;
+  }
+
   setTargetHoldDuration(durationSeconds: number): void {
     const rounded = Math.round(durationSeconds * 10) / 10;
     this.targetHoldDuration = Math.max(0.1, Math.min(30.0, rounded));
@@ -74,8 +82,8 @@ export class KinematicsTracker {
     this.flexRepCount = 0;
     this.extRepCount = 0;
     this.repCount = 0;
-    this.flexLocked = false;
-    this.extLocked = false;
+    this.flexLocked = true;
+    this.extLocked = true;
     this.holdStartTimestampMs = null;
     this.currentHoldTime = 0;
   }
@@ -104,8 +112,8 @@ export class KinematicsTracker {
     this.repCount = 0;
     this.flexRepCount = 0;
     this.extRepCount = 0;
-    this.flexLocked = false;
-    this.extLocked = false;
+    this.flexLocked = true;
+    this.extLocked = true;
     this.lastAngle = null;
     this.lastTimestampMs = null;
     this.currentVelocity = 0;

@@ -1,11 +1,17 @@
 import { useEffect } from "react";
 
 interface SideSelectModalProps {
+  title?: string;
+  subtitle?: string;
+  showBoth?: boolean;
   onSelectSide: (side: "left" | "right" | "both") => void;
   onBack: () => void;
 }
 
 export default function SideSelectModal({
+  title = "Select Leg to Calibrate",
+  subtitle = "Choose the target leg or calibrate both legs to compare Range of Motion.",
+  showBoth = true,
   onSelectSide,
   onBack,
 }: SideSelectModalProps) {
@@ -24,7 +30,7 @@ export default function SideSelectModal({
       } else if (e.key === "r" || e.key === "R") {
         e.preventDefault();
         onSelectSide("right");
-      } else if (e.key === "b" || e.key === "B") {
+      } else if ((e.key === "b" || e.key === "B") && showBoth) {
         e.preventDefault();
         onSelectSide("both");
       } else if (e.key === "q" || e.key === "Q") {
@@ -35,7 +41,7 @@ export default function SideSelectModal({
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onSelectSide, onBack]);
+  }, [onSelectSide, onBack, showBoth]);
 
   return (
     <div className="modal-backdrop">
@@ -47,41 +53,43 @@ export default function SideSelectModal({
       >
         <div className="mode-select-header">
           <h2 id="side-select-title" className="mode-select-title">
-            Select Leg to Calibrate
+            {title}
           </h2>
           <p className="mode-select-subtitle">
-            Choose the target leg or calibrate both legs to compare Range of Motion.
+            {subtitle}
           </p>
         </div>
 
         {/* Both Legs option */}
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            padding: "0.85rem 1.15rem",
-            background: "var(--bg-secondary)",
-            borderRadius: "var(--radius)",
-            border: "1px solid var(--border-subtle)",
-          }}
-        >
-          <div style={{ textAlign: "left" }}>
-            <h3 className="mode-card-title">Both Legs</h3>
-            <p style={{ margin: "0.3rem 0 0 0", fontSize: "0.84rem", color: "var(--text-secondary)" }}>
-              Step through left and right leg calibration.
-            </p>
-          </div>
-          <button
-            id="select-both-legs-btn"
-            type="button"
-            className="btn btn-secondary"
-            style={{ fontSize: "0.88rem", padding: "0.55rem 1rem" }}
-            onClick={() => onSelectSide("both")}
+        {showBoth && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              padding: "0.85rem 1.15rem",
+              background: "var(--bg-secondary)",
+              borderRadius: "var(--radius)",
+              border: "1px solid var(--border-subtle)",
+            }}
           >
-            Both Legs [B]
-          </button>
-        </div>
+            <div style={{ textAlign: "left" }}>
+              <h3 className="mode-card-title">Both Legs</h3>
+              <p style={{ margin: "0.3rem 0 0 0", fontSize: "0.84rem", color: "var(--text-secondary)" }}>
+                Step through left and right leg calibration.
+              </p>
+            </div>
+            <button
+              id="select-both-legs-btn"
+              type="button"
+              className="btn btn-secondary"
+              style={{ fontSize: "0.88rem", padding: "0.55rem 1rem" }}
+              onClick={() => onSelectSide("both")}
+            >
+              Both Legs [B]
+            </button>
+          </div>
+        )}
 
         <div className="mode-select-cards" style={{ gridTemplateColumns: "1fr 1fr" }}>
           {/* Left Leg */}

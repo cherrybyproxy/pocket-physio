@@ -7,7 +7,7 @@ import {
   FilesetResolver,
   type NormalizedLandmark,
 } from "@mediapipe/tasks-vision";
-import { PoseLandmarkFilter } from "./oneEuroFilter";
+import { PoseLandmarkFilter, OneEuroFilter, type FilterableLandmark } from "./oneEuroFilter";
 
 export { type NormalizedLandmark };
 
@@ -46,6 +46,8 @@ export interface PoseState {
   // per-leg confidence — false when any key joint is occluded or below confidence threshold
   leftVisible: boolean;
   rightVisible: boolean;
+  torsoVisible: boolean;
+  trackingOk: boolean;
   // normalized landmarks formatted for skeleton drawing
   normalizedLandmarks: NormalizedLandmark[];
 }
@@ -71,6 +73,84 @@ function applyEma(curr: number, prev: number | null, alpha: number): number {
   return alpha * curr + (1 - alpha) * prev;
 }
 
+// torso visibility check: requires visible shoulder and hip and sufficient torso height
+function isTorsoVisible(
+  lSh?: NormalizedLandmark,
+  rSh?: NormalizedLandmark,
+  lHip?: NormalizedLandmark,
+  rHip?: NormalizedLandmark
+): boolean {
+  if (!lSh || !rSh || !lHip || !rHip) return false;
+  const visSh = Math.max(lSh.visibility ?? 0, rSh.visibility ?? 0);
+  const visHip = Math.max(lHip.visibility ?? 0, rHip.visibility ?? 0);
+  if (visSh < 0.6 || visHip < 0.6) return false;
+  const torsoHeight = Math.hypot(
+    (lSh.x + rSh.x) / 2 - (lHip.x + rHip.x) / 2,
+    (lSh.y + rSh.y) / 2 - (lHip.y + rHip.y) / 2
+  );
+  return torsoHeight > 0.08;
+}
+
+// plausibility check for each leg:
+// 1. joints have reasonable visibility (threshold >= 0.5)
+// 2. all 3 joints are inside the frame (0.01 to 0.99)
+// 3. 3D thigh and shank lengths are human-sized (0.20 to 0.75 m), thigh/shank ratio between 0.55 and 1.8
+// 4. knee didn't jump wildly (> 0.20 of frame in a single frame)
+function checkLegPlausibility(
+  hip: NormalizedLandmark | undefined,
+  knee: NormalizedLandmark | undefined,
+  ankle: NormalizedLandmark | undefined,
+  wHip: FilterableLandmark | undefined,
+  wKnee: FilterableLandmark | undefined,
+  wAnk: FilterableLandmark | undefined,
+  prevKnee: { x: number; y: number } | null
+): boolean {
+  if (!hip || !knee || !ankle || !wHip || !wKnee || !wAnk) return false;
+
+  // 1. joints have visibility >= 0.5
+  if (
+    (hip.visibility ?? 0) < 0.5 ||
+    (knee.visibility ?? 0) < 0.5 ||
+    (ankle.visibility ?? 0) < 0.5
+  ) {
+    return false;
+  }
+
+  // 2. all 3 joints are inside the frame (0.01 to 0.99)
+  const joints = [hip, knee, ankle];
+  for (const j of joints) {
+    if (j.x < 0.01 || j.x > 0.99 || j.y < 0.01 || j.y > 0.99) {
+      return false;
+    }
+  }
+
+  // 3. 3D thigh and shank lengths are human-sized (0.20 to 0.75 m), thigh/shank ratio between 0.55 and 1.8
+  const thighLen = Math.hypot(
+    wHip.x - wKnee.x,
+    wHip.y - wKnee.y,
+    (wHip.z ?? 0) - (wKnee.z ?? 0)
+  );
+  const shankLen = Math.hypot(
+    wKnee.x - wAnk.x,
+    wKnee.y - wAnk.y,
+    (wKnee.z ?? 0) - (wAnk.z ?? 0)
+  );
+
+  if (thighLen < 0.20 || thighLen > 0.75) return false;
+  if (shankLen < 0.20 || shankLen > 0.75) return false;
+
+  const ratio = thighLen / shankLen;
+  if (ratio < 0.55 || ratio > 1.8) return false;
+
+  // 4. knee didn't jump wildly
+  if (prevKnee) {
+    const jump = Math.hypot(knee.x - prevKnee.x, knee.y - prevKnee.y);
+    if (jump > 0.20) return false;
+  }
+
+  return true;
+}
+
 export class PoseEngine {
   injuredSide: "left" | "right" = "left";
   public alpha: number = 0.35;
@@ -79,15 +159,29 @@ export class PoseEngine {
   private initPromise: Promise<void> | null = null;
   private lastTimestampMs = -1;
 
-  // 1-euro filters for rock-solid stability and zero lag
+  // 1-euro filters tuned for rock-solid stability at rest and zero lag during motion
   private landmarkFilter = new PoseLandmarkFilter(33, 0.5, 0.02);
   private worldLandmarkFilter = new PoseLandmarkFilter(33, 0.5, 0.02);
+  private angleFilterL = new OneEuroFilter(0.6, 0.02);
+  private angleFilterR = new OneEuroFilter(0.6, 0.02);
 
   // temporal side-on alignment memory
   private prevShoulderRatio: number | null = null;
   private prevHipRatio: number | null = null;
   private prevW: number | null = null;
   private prevLean: number | null = null;
+
+  // trust gate streak and temporal knee position
+  private leftStreak = 0;
+  private rightStreak = 0;
+  private prevKneeL: { x: number; y: number } | null = null;
+  private prevKneeR: { x: number; y: number } | null = null;
+  private lastGoodAngleL: number | null = null;
+  private lastGoodAngleR: number | null = null;
+  private lastGoodTimeL: number | null = null;
+  private lastGoodTimeR: number | null = null;
+  private lastGoodTargetAngle: number | null = null;
+  private lastGoodTargetTime: number | null = null;
 
   async init(): Promise<void> {
     if (this.landmarker) return Promise.resolve();
@@ -113,9 +207,9 @@ export class PoseEngine {
             },
             runningMode: "VIDEO",
             numPoses: 1,
-            minPoseDetectionConfidence: 0.5,
-            minPosePresenceConfidence: 0.5,
-            minTrackingConfidence: 0.5,
+            minPoseDetectionConfidence: 0.6,
+            minPosePresenceConfidence: 0.6,
+            minTrackingConfidence: 0.6,
           });
           console.log("[PoseEngine] PoseLandmarker initialized with GPU delegate.");
         } catch (gpuErr) {
@@ -127,9 +221,9 @@ export class PoseEngine {
             },
             runningMode: "VIDEO",
             numPoses: 1,
-            minPoseDetectionConfidence: 0.5,
-            minPosePresenceConfidence: 0.5,
-            minTrackingConfidence: 0.5,
+            minPoseDetectionConfidence: 0.6,
+            minPosePresenceConfidence: 0.6,
+            minTrackingConfidence: 0.6,
           });
           console.log("[PoseEngine] PoseLandmarker initialized with CPU delegate.");
         }
@@ -148,10 +242,22 @@ export class PoseEngine {
   resetFilters(): void {
     this.landmarkFilter.reset();
     this.worldLandmarkFilter.reset();
+    this.angleFilterL.reset();
+    this.angleFilterR.reset();
     this.prevW = null;
     this.prevLean = null;
     this.prevShoulderRatio = null;
     this.prevHipRatio = null;
+    this.leftStreak = 0;
+    this.rightStreak = 0;
+    this.prevKneeL = null;
+    this.prevKneeR = null;
+    this.lastGoodAngleL = null;
+    this.lastGoodAngleR = null;
+    this.lastGoodTimeL = null;
+    this.lastGoodTimeR = null;
+    this.lastGoodTargetAngle = null;
+    this.lastGoodTargetTime = null;
   }
 
   // processes video frame directly via MediaPipe PoseLandmarker
@@ -184,16 +290,16 @@ export class PoseEngine {
       !result ||
       !result.landmarks ||
       result.landmarks.length === 0 ||
-      !result.landmarks[0]
+      !result.landmarks[0] ||
+      !result.worldLandmarks ||
+      !result.worldLandmarks[0] ||
+      result.worldLandmarks[0].length === 0
     ) {
       return null;
     }
 
     const rawNorm = result.landmarks[0];
-    const rawWorld =
-      result.worldLandmarks && result.worldLandmarks[0] && result.worldLandmarks[0].length > 0
-        ? result.worldLandmarks[0]
-        : rawNorm;
+    const rawWorld = result.worldLandmarks[0];
 
     // apply 1-euro adaptive speed filtering: heavy noise smoothing at rest, zero lag when moving
     const normalizedLandmarks: NormalizedLandmark[] = this.landmarkFilter.filter(rawNorm, validTimestamp);
@@ -217,8 +323,26 @@ export class PoseEngine {
     const wLAnk = worldLandmarks[MEDIAPIPE_KEYPOINTS.LEFT_ANKLE];
     const wRAnk = worldLandmarks[MEDIAPIPE_KEYPOINTS.RIGHT_ANKLE];
 
-    const lVisible = (lHip?.visibility ?? 1) >= 0.5 && (lKnee?.visibility ?? 1) >= 0.5;
-    const rVisible = (rHip?.visibility ?? 1) >= 0.5 && (rKnee?.visibility ?? 1) >= 0.5;
+    // plausibility checks for each leg (hysteresis streak prevents frame-to-frame dropouts)
+    const isLeftGood = checkLegPlausibility(lHip, lKnee, lAnkle, wLHip, wLKnee, wLAnk, this.prevKneeL);
+    if (isLeftGood) {
+      this.leftStreak = Math.min(10, this.leftStreak + 1);
+      this.prevKneeL = { x: lKnee.x, y: lKnee.y };
+    } else {
+      this.leftStreak = Math.max(0, this.leftStreak - 2);
+    }
+
+    const isRightGood = checkLegPlausibility(rHip, rKnee, rAnkle, wRHip, wRKnee, wRAnk, this.prevKneeR);
+    if (isRightGood) {
+      this.rightStreak = Math.min(10, this.rightStreak + 1);
+      this.prevKneeR = { x: rKnee.x, y: rKnee.y };
+    } else {
+      this.rightStreak = Math.max(0, this.rightStreak - 2);
+    }
+
+    const leftVisible = this.leftStreak >= 3;
+    const rightVisible = this.rightStreak >= 3;
+    const trackingOk = this.injuredSide === "left" ? leftVisible : rightVisible;
 
     // determine near side from depth
     let nearSide: "left" | "right" | "unknown" = "unknown";
@@ -228,82 +352,121 @@ export class PoseEngine {
       }
     }
 
-    // compute 3D metric knee angles directly from filtered world landmarks (avoids dual-stage filter lag)
-    const angleL = getAngle3d(
+    // compute 3D metric knee angles directly from filtered world landmarks
+    const rawAngleL = getAngle3d(
       [wLHip.x, wLHip.y, wLHip.z ?? 0],
       [wLKnee.x, wLKnee.y, wLKnee.z ?? 0],
       [wLAnk.x, wLAnk.y, wLAnk.z ?? 0]
     );
-    const angleR = getAngle3d(
+    const rawAngleR = getAngle3d(
       [wRHip.x, wRHip.y, wRHip.z ?? 0],
       [wRKnee.x, wRKnee.y, wRKnee.z ?? 0],
       [wRAnk.x, wRAnk.y, wRAnk.z ?? 0]
     );
 
-    const targetAngle = this.injuredSide === "left" ? angleL : angleR;
+    // 1-euro angle filter completely silences resting jitter while following fast movements with zero lag
+    let angleL: number;
+    if (leftVisible && !isNaN(rawAngleL)) {
+      angleL = this.angleFilterL.filter(rawAngleL, validTimestamp);
+      this.lastGoodAngleL = angleL;
+      this.lastGoodTimeL = validTimestamp;
+    } else if (this.lastGoodAngleL !== null && this.lastGoodTimeL !== null && validTimestamp - this.lastGoodTimeL <= 300) {
+      angleL = this.lastGoodAngleL;
+    } else {
+      angleL = isNaN(rawAngleL) ? 0 : rawAngleL;
+    }
 
-    // side-on view alignment check:
-    let isSideAligned = true;
-    let sideAlignmentWarning: string | null = null;
+    let angleR: number;
+    if (rightVisible && !isNaN(rawAngleR)) {
+      angleR = this.angleFilterR.filter(rawAngleR, validTimestamp);
+      this.lastGoodAngleR = angleR;
+      this.lastGoodTimeR = validTimestamp;
+    } else if (this.lastGoodAngleR !== null && this.lastGoodTimeR !== null && validTimestamp - this.lastGoodTimeR <= 300) {
+      angleR = this.lastGoodAngleR;
+    } else {
+      angleR = isNaN(rawAngleR) ? 0 : rawAngleR;
+    }
 
-    const shoulderSpan = Math.abs(lSh.x - rSh.x);
-    const hipSpan = Math.abs(lHip.x - rHip.x);
-    const torsoHeight = Math.hypot(
-      (lSh.x + rSh.x) / 2 - (lHip.x + rHip.x) / 2,
-      (lSh.y + rSh.y) / 2 - (lHip.y + rHip.y) / 2
-    );
+    let targetAngle = this.injuredSide === "left" ? angleL : angleR;
 
-    if (torsoHeight > 0.08) {
-      const rawShoulderRatio = shoulderSpan / torsoHeight;
-      const rawHipRatio = hipSpan / torsoHeight;
-      this.prevShoulderRatio = applyEma(rawShoulderRatio, this.prevShoulderRatio, 0.25);
-      this.prevHipRatio = applyEma(rawHipRatio, this.prevHipRatio, 0.25);
-
-      const smoothShoulder = this.prevShoulderRatio ?? rawShoulderRatio;
-      const smoothHip = this.prevHipRatio ?? rawHipRatio;
-
-      if (smoothShoulder > 0.46 || smoothHip > 0.40) {
-        isSideAligned = false;
-        sideAlignmentWarning = "Turn 90° sideways to the camera";
+    if (trackingOk) {
+      this.lastGoodTargetAngle = targetAngle;
+      this.lastGoodTargetTime = validTimestamp;
+    } else {
+      if (this.lastGoodTargetAngle !== null && this.lastGoodTargetTime !== null && validTimestamp - this.lastGoodTargetTime <= 300) {
+        targetAngle = this.lastGoodTargetAngle;
+      } else if (this.lastGoodTargetTime !== null && validTimestamp - this.lastGoodTargetTime > 1500) {
+        this.resetFilters();
       }
     }
 
-    // frontal plane metrics:
-    // 1. weight distribution across feet
-    const comX = (lSh.x + rSh.x) / 2;
-    const bosWidth = Math.abs(rAnkle.x - lAnkle.x);
-    const healthyAnkleX = this.injuredSide === "left" ? rAnkle.x : lAnkle.x;
+    // torso visibility check: prevents fake load and lean numbers when torso is out of frame
+    const torsoVisible = isTorsoVisible(lSh, rSh, lHip, rHip);
 
-    let rawW = 50;
-    if (bosWidth > 0.05) {
-      const distFromHealthy = Math.abs(comX - healthyAnkleX);
-      rawW = Math.max(0, Math.min(100, (distFromHealthy / bosWidth) * 100));
+    // side-on view alignment check
+    let isSideAligned = true;
+    let sideAlignmentWarning: string | null = null;
+    let leanDirection: "injured" | "healthy" | "centered" = "centered";
+
+    if (torsoVisible) {
+      const shoulderSpan = Math.abs(lSh.x - rSh.x);
+      const hipSpan = Math.abs(lHip.x - rHip.x);
+      const torsoHeight = Math.hypot(
+        (lSh.x + rSh.x) / 2 - (lHip.x + rHip.x) / 2,
+        (lSh.y + rSh.y) / 2 - (lHip.y + rHip.y) / 2
+      );
+
+      if (torsoHeight > 0.08) {
+        const rawShoulderRatio = shoulderSpan / torsoHeight;
+        const rawHipRatio = hipSpan / torsoHeight;
+        this.prevShoulderRatio = applyEma(rawShoulderRatio, this.prevShoulderRatio, 0.25);
+        this.prevHipRatio = applyEma(rawHipRatio, this.prevHipRatio, 0.25);
+
+        const smoothShoulder = this.prevShoulderRatio ?? rawShoulderRatio;
+        const smoothHip = this.prevHipRatio ?? rawHipRatio;
+
+        if (smoothShoulder > 0.46 || smoothHip > 0.40) {
+          isSideAligned = false;
+          sideAlignmentWarning = "Turn 90° sideways to the camera";
+        }
+      }
+
+      // frontal plane metrics:
+      // 1. weight distribution across feet
+      const comX = (lSh.x + rSh.x) / 2;
+      const bosWidth = Math.abs(rAnkle.x - lAnkle.x);
+      const healthyAnkleX = this.injuredSide === "left" ? rAnkle.x : lAnkle.x;
+
+      let rawW = 50;
+      if (bosWidth > 0.05) {
+        const distFromHealthy = Math.abs(comX - healthyAnkleX);
+        rawW = Math.max(0, Math.min(100, (distFromHealthy / bosWidth) * 100));
+      }
+      this.prevW = applyEma(rawW, this.prevW, 0.35);
+
+      // 2. trunk lean relative to true vertical
+      const midSh: Vec2 = [(lSh.x + rSh.x) / 2, (lSh.y + rSh.y) / 2];
+      const midHip: Vec2 = [(lHip.x + rHip.x) / 2, (lHip.y + rHip.y) / 2];
+      const trunkVec: Vec2 = [midSh[0] - midHip[0], midSh[1] - midHip[1]];
+      const vertical: Vec2 = [0, -1];
+      const trunkNorm = Math.sqrt(trunkVec[0] ** 2 + trunkVec[1] ** 2);
+
+      let rawBodyLean = 0;
+      if (trunkNorm > 0) {
+        const dot = trunkVec[0] * vertical[0] + trunkVec[1] * vertical[1];
+        const cosine = Math.max(-1, Math.min(1, dot / trunkNorm));
+        rawBodyLean = (Math.acos(cosine) * 180) / Math.PI;
+      }
+
+      const lateralShift = trunkVec[0];
+      if (Math.abs(lateralShift) < 0.015 || rawBodyLean < 2) {
+        leanDirection = "centered";
+      } else {
+        const leaningSide = lateralShift > 0 ? "left" : "right";
+        leanDirection = leaningSide === this.injuredSide ? "injured" : "healthy";
+      }
+      this.prevLean = applyEma(rawBodyLean, this.prevLean, 0.35);
     }
-    this.prevW = applyEma(rawW, this.prevW, 0.35);
-
-    // 2. trunk lean relative to true vertical
-    const midSh: Vec2 = [(lSh.x + rSh.x) / 2, (lSh.y + rSh.y) / 2];
-    const midHip: Vec2 = [(lHip.x + rHip.x) / 2, (lHip.y + rHip.y) / 2];
-    const trunkVec: Vec2 = [midSh[0] - midHip[0], midSh[1] - midHip[1]];
-    const vertical: Vec2 = [0, -1];
-    const trunkNorm = Math.sqrt(trunkVec[0] ** 2 + trunkVec[1] ** 2);
-
-    let rawBodyLean = 0;
-    if (trunkNorm > 0) {
-      const dot = trunkVec[0] * vertical[0] + trunkVec[1] * vertical[1];
-      const cosine = Math.max(-1, Math.min(1, dot / trunkNorm));
-      rawBodyLean = (Math.acos(cosine) * 180) / Math.PI;
-    }
-
-    const lateralShift = trunkVec[0];
-    let leanDirection: "injured" | "healthy" | "centered";
-    if (Math.abs(lateralShift) < 0.015 || rawBodyLean < 2) {
-      leanDirection = "centered";
-    } else {
-      const leaningSide = lateralShift > 0 ? "left" : "right";
-      leanDirection = leaningSide === this.injuredSide ? "injured" : "healthy";
-    }
-    this.prevLean = applyEma(rawBodyLean, this.prevLean, 0.35);
 
     return {
       targetKneeAngle: targetAngle,
@@ -312,12 +475,14 @@ export class PoseEngine {
       inferMs,
       isSideAligned,
       sideAlignmentWarning,
-      weightDist: this.prevW ?? 50,
-      bodyLean: this.prevLean ?? 0,
-      leanDirection,
+      weightDist: torsoVisible ? (this.prevW ?? 50) : 50,
+      bodyLean: torsoVisible ? (this.prevLean ?? 0) : 0,
+      leanDirection: torsoVisible ? leanDirection : "centered",
       nearSide,
-      leftVisible: lVisible,
-      rightVisible: rVisible,
+      leftVisible,
+      rightVisible,
+      torsoVisible,
+      trackingOk,
       normalizedLandmarks,
     };
   }
