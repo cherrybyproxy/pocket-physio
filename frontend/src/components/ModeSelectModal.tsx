@@ -66,7 +66,7 @@ export default function ModeSelectModal({
             </button>
           </div>
 
-          {/* Manual Calibration - Side-on */}
+          {/* Manual calibration measures the selected leg in its side-on plane. */}
           <div
             className="mode-card"
             onClick={onSelectManual}
@@ -82,10 +82,10 @@ export default function ModeSelectModal({
             <div className="mode-card-body">
               <div className="mode-card-header">
                 <h3 className="mode-card-title">Manual Calibration</h3>
-                <span className="mode-badge">Side-on</span>
+                <span className="mode-badge">Leg side-on</span>
               </div>
               <p className="mode-card-desc">
-                Position camera to your side. Choose your target leg or both, then step through guided angle captures.
+                Keep the selected leg side-on to the camera. Your torso can face any direction. Choose one or both legs, then capture the guided angles.
               </p>
             </div>
             <button

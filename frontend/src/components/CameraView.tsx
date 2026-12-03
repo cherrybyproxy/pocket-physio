@@ -198,7 +198,8 @@ export default function CameraView({
               currentPose.normalizedLandmarks,
               canvas.width,
               canvas.height,
-              filterSideRef.current
+              filterSideRef.current,
+              { left: currentPose.leftVisible, right: currentPose.rightVisible }
             );
 
             // draw frontal diagnostic overlays (plumb line, knee valgus, pelvic tilt)

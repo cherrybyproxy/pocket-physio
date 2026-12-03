@@ -765,8 +765,8 @@ export default function CalibrationFlow({
       } else if (state === "manual_min_l") {
         const leftValid = anglesValid && pose.leftVisible && !isNaN(pose.leftKneeAngle);
         const instruction = leftValid
-          ? "Straighten left leg."
-          : "Straighten left leg. Ensure leg is visible.";
+          ? "Straighten left leg; keep the leg side-on to camera."
+          : "Straighten left leg; keep it side-on and visible.";
         drawHudText(
           ctx,
           instruction,
@@ -780,15 +780,11 @@ export default function CalibrationFlow({
           ? `LEFT: curr: ${Math.round(pose.leftKneeAngle)}°`
           : "LEFT: curr: --°";
         drawHudText(ctx, lStr, leftX, y, "#AC3834", fontSize);
-        if (anglesValid && !pose.isSideAligned) {
-          y += lineGap;
-          drawHudText(ctx, "Turn 90° sideways to the camera", leftX, y, "#89429b", fontSize);
-        }
       } else if (state === "manual_max_l") {
         const leftValid = anglesValid && pose.leftVisible && !isNaN(pose.leftKneeAngle);
         const instruction = leftValid
-          ? "Bend left knee."
-          : "Bend left knee. Ensure leg is visible.";
+          ? "Bend left knee; keep the leg side-on to camera."
+          : "Bend left knee; keep the leg side-on and visible.";
         drawHudText(
           ctx,
           instruction,
@@ -802,15 +798,11 @@ export default function CalibrationFlow({
           ? `LEFT: curr: ${Math.round(pose.leftKneeAngle)}°`
           : "LEFT: curr: --°";
         drawHudText(ctx, lStr, leftX, y, "#AC3834", fontSize);
-        if (anglesValid && !pose.isSideAligned) {
-          y += lineGap;
-          drawHudText(ctx, "Turn 90° sideways to the camera", leftX, y, "#89429b", fontSize);
-        }
       } else if (state === "manual_min_r") {
         const rightValid = anglesValid && pose.rightVisible && !isNaN(pose.rightKneeAngle);
         const instruction = rightValid
-          ? "Straighten right leg."
-          : "Straighten right leg. Ensure leg is visible.";
+          ? "Straighten right leg; keep the leg side-on to camera."
+          : "Straighten right leg; keep it side-on and visible.";
         drawHudText(
           ctx,
           instruction,
@@ -824,15 +816,11 @@ export default function CalibrationFlow({
           ? `RIGHT: curr: ${Math.round(pose.rightKneeAngle)}°`
           : "RIGHT: curr: --°";
         drawHudText(ctx, rStr, leftX, y, "#4292C6", fontSize);
-        if (anglesValid && !pose.isSideAligned) {
-          y += lineGap;
-          drawHudText(ctx, "Turn 90° sideways to the camera", leftX, y, "#89429b", fontSize);
-        }
       } else if (state === "manual_max_r") {
         const rightValid = anglesValid && pose.rightVisible && !isNaN(pose.rightKneeAngle);
         const instruction = rightValid
-          ? "Bend right knee."
-          : "Bend right knee. Ensure leg is visible.";
+          ? "Bend right knee; keep the leg side-on to camera."
+          : "Bend right knee; keep the leg side-on and visible.";
         drawHudText(
           ctx,
           instruction,
@@ -846,10 +834,6 @@ export default function CalibrationFlow({
           ? `RIGHT: curr: ${Math.round(pose.rightKneeAngle)}°`
           : "RIGHT: curr: --°";
         drawHudText(ctx, rStr, leftX, y, "#4292C6", fontSize);
-        if (anglesValid && !pose.isSideAligned) {
-          y += lineGap;
-          drawHudText(ctx, "Turn 90° sideways to the camera", leftX, y, "#89429b", fontSize);
-        }
       } else if (state === "tracking_mode_select") {
         drawHudText(
           ctx,

@@ -59,7 +59,8 @@ export function drawSkeleton(
   landmarks: NormalizedLandmark[],
   width: number,
   height: number,
-  filterSide?: "left" | "right" | "all"
+  filterSide?: "left" | "right" | "all",
+  visibleSides?: { left: boolean; right: boolean }
 ): void {
   if (!landmarks || landmarks.length === 0) return;
 
@@ -78,6 +79,8 @@ export function drawSkeleton(
     if (filterSide === "right" && (!RIGHT_JOINTS.has(i) || !RIGHT_JOINTS.has(j))) {
       continue;
     }
+    if (LEFT_JOINTS.has(i) && LEFT_JOINTS.has(j) && visibleSides?.left === false) continue;
+    if (RIGHT_JOINTS.has(i) && RIGHT_JOINTS.has(j) && visibleSides?.right === false) continue;
 
     const a = landmarks[i];
     const b = landmarks[j];
@@ -98,6 +101,8 @@ export function drawSkeleton(
   for (const i of VISIBLE_JOINTS) {
     if (filterSide === "left" && !LEFT_JOINTS.has(i)) continue;
     if (filterSide === "right" && !RIGHT_JOINTS.has(i)) continue;
+    if (LEFT_JOINTS.has(i) && visibleSides?.left === false) continue;
+    if (RIGHT_JOINTS.has(i) && visibleSides?.right === false) continue;
 
     const lm = landmarks[i];
     if (!lm) continue;

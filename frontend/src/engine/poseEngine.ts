@@ -91,11 +91,12 @@ function isTorsoVisible(
   return torsoHeight > 0.08;
 }
 
-// plausibility check for each leg:
-// 1. joints have reasonable visibility (threshold >= 0.5)
-// 2. all 3 joints are inside the frame (0.01 to 0.99)
+// plausibility check for each leg. Knee ROM depends only on these three joints;
+// torso landmarks must never gate this check.
+// 1. knee and ankle have reasonable visibility; hip may be estimated near a cropped frame edge
+// 2. knee and ankle are inside the frame; allow a small crop margin for the hip
 // 3. 3D thigh and shank lengths are human-sized (0.20 to 0.75 m), thigh/shank ratio between 0.55 and 1.8
-// 4. knee didn't jump wildly (> 0.20 of frame in a single frame)
+// 4. knee didn't jump wildly (> 0.28 of frame in a single frame)
 function checkLegPlausibility(
   hip: NormalizedLandmark | undefined,
   knee: NormalizedLandmark | undefined,
@@ -103,25 +104,31 @@ function checkLegPlausibility(
   wHip: FilterableLandmark | undefined,
   wKnee: FilterableLandmark | undefined,
   wAnk: FilterableLandmark | undefined,
-  prevKnee: { x: number; y: number } | null
+  prevKnee: Vec2 | null,
+  heel: NormalizedLandmark | undefined,
+  wHeel: FilterableLandmark | undefined
 ): boolean {
   if (!hip || !knee || !ankle || !wHip || !wKnee || !wAnk) return false;
 
-  // 1. joints have visibility >= 0.5
+  // The pelvis landmark can lose confidence when the camera crops at midriff
+  // level. Keep it in the trust gate, but don't require torso-level confidence.
   if (
-    (hip.visibility ?? 0) < 0.5 ||
-    (knee.visibility ?? 0) < 0.5 ||
-    (ankle.visibility ?? 0) < 0.5
+    (hip.visibility ?? 0) < 0.2 ||
+    (knee.visibility ?? 0) < 0.45 ||
+    (ankle.visibility ?? 0) < 0.60
   ) {
     return false;
   }
 
-  // 2. all 3 joints are inside the frame (0.01 to 0.99)
-  const joints = [hip, knee, ankle];
-  for (const j of joints) {
-    if (j.x < 0.01 || j.x > 0.99 || j.y < 0.01 || j.y > 0.99) {
-      return false;
-    }
+  // The knee and ankle must be on screen. The hip may sit just above the
+  // image when framing starts around the waist, while its world position is
+  // still usable for the hip-knee-ankle angle.
+  if (
+    knee.x < 0.01 || knee.x > 0.99 || knee.y < 0.01 || knee.y > 0.99 ||
+    ankle.x < 0.01 || ankle.x > 0.99 || ankle.y < 0.01 || ankle.y > 0.99 ||
+    hip.x < -0.10 || hip.x > 1.10 || hip.y < -0.25 || hip.y > 0.99
+  ) {
+    return false;
   }
 
   // 3. 3D thigh and shank lengths are human-sized (0.20 to 0.75 m), thigh/shank ratio between 0.55 and 1.8
@@ -139,13 +146,27 @@ function checkLegPlausibility(
   if (thighLen < 0.20 || thighLen > 0.75) return false;
   if (shankLen < 0.20 || shankLen > 0.75) return false;
 
+  // If the heel is confidently detected, verify the ankle sits close to the
+  // foot rather than partway up the shin. This catches common ankle landmark
+  // drift while leaving the ROM angle itself based only on hip, knee, ankle.
+  if (heel && wHeel && (heel.visibility ?? 0) >= 0.35) {
+    const heelToAnkle = Math.hypot(
+      wAnk.x - wHeel.x,
+      wAnk.y - wHeel.y,
+      (wAnk.z ?? 0) - (wHeel.z ?? 0)
+    );
+    if (heelToAnkle > Math.min(0.24, shankLen * 0.48)) return false;
+  }
+
   const ratio = thighLen / shankLen;
   if (ratio < 0.55 || ratio > 1.8) return false;
 
-  // 4. knee didn't jump wildly
+  // 4. reject a sudden knee landmark swap. Don't gate on hip motion: the
+  // model's estimated pelvis point is less stable when the torso is cropped.
   if (prevKnee) {
-    const jump = Math.hypot(knee.x - prevKnee.x, knee.y - prevKnee.y);
-    if (jump > 0.20) return false;
+    if (Math.hypot(knee.x - prevKnee[0], knee.y - prevKnee[1]) > 0.28) {
+      return false;
+    }
   }
 
   return true;
@@ -158,6 +179,9 @@ export class PoseEngine {
   private isInitializing = false;
   private initPromise: Promise<void> | null = null;
   private lastTimestampMs = -1;
+  private lastPoseState: PoseState | null = null;
+  private lastPoseStateTimestampMs = -Infinity;
+  private readonly poseDropoutGraceMs = 250;
 
   // 1-euro filters tuned for rock-solid stability at rest and zero lag during motion
   private landmarkFilter = new PoseLandmarkFilter(33, 0.5, 0.02);
@@ -174,8 +198,8 @@ export class PoseEngine {
   // trust gate streak and temporal knee position
   private leftStreak = 0;
   private rightStreak = 0;
-  private prevKneeL: { x: number; y: number } | null = null;
-  private prevKneeR: { x: number; y: number } | null = null;
+  private prevKneeL: Vec2 | null = null;
+  private prevKneeR: Vec2 | null = null;
   private lastGoodAngleL: number | null = null;
   private lastGoodAngleR: number | null = null;
   private lastGoodTimeL: number | null = null;
@@ -207,9 +231,9 @@ export class PoseEngine {
             },
             runningMode: "VIDEO",
             numPoses: 1,
-            minPoseDetectionConfidence: 0.6,
-            minPosePresenceConfidence: 0.6,
-            minTrackingConfidence: 0.6,
+            minPoseDetectionConfidence: 0.4,
+            minPosePresenceConfidence: 0.4,
+            minTrackingConfidence: 0.4,
           });
           console.log("[PoseEngine] PoseLandmarker initialized with GPU delegate.");
         } catch (gpuErr) {
@@ -221,9 +245,9 @@ export class PoseEngine {
             },
             runningMode: "VIDEO",
             numPoses: 1,
-            minPoseDetectionConfidence: 0.6,
-            minPosePresenceConfidence: 0.6,
-            minTrackingConfidence: 0.6,
+            minPoseDetectionConfidence: 0.4,
+            minPosePresenceConfidence: 0.4,
+            minTrackingConfidence: 0.4,
           });
           console.log("[PoseEngine] PoseLandmarker initialized with CPU delegate.");
         }
@@ -248,6 +272,8 @@ export class PoseEngine {
     this.prevLean = null;
     this.prevShoulderRatio = null;
     this.prevHipRatio = null;
+    this.lastPoseState = null;
+    this.lastPoseStateTimestampMs = -Infinity;
     this.leftStreak = 0;
     this.rightStreak = 0;
     this.prevKneeL = null;
@@ -282,7 +308,7 @@ export class PoseEngine {
       result = this.landmarker.detectForVideo(video, validTimestamp);
     } catch (err) {
       console.warn("[PoseEngine] detectForVideo error:", err);
-      return null;
+      return this.getRecentPose(validTimestamp);
     }
     const inferMs = Math.round((performance.now() - t0) * 10) / 10;
 
@@ -295,7 +321,7 @@ export class PoseEngine {
       !result.worldLandmarks[0] ||
       result.worldLandmarks[0].length === 0
     ) {
-      return null;
+      return this.getRecentPose(validTimestamp);
     }
 
     const rawNorm = result.landmarks[0];
@@ -322,22 +348,31 @@ export class PoseEngine {
     const wRKnee = worldLandmarks[MEDIAPIPE_KEYPOINTS.RIGHT_KNEE];
     const wLAnk = worldLandmarks[MEDIAPIPE_KEYPOINTS.LEFT_ANKLE];
     const wRAnk = worldLandmarks[MEDIAPIPE_KEYPOINTS.RIGHT_ANKLE];
+    const wLHeel = worldLandmarks[MEDIAPIPE_KEYPOINTS.LEFT_HEEL];
+    const wRHeel = worldLandmarks[MEDIAPIPE_KEYPOINTS.RIGHT_HEEL];
+    const lHeel = normalizedLandmarks[MEDIAPIPE_KEYPOINTS.LEFT_HEEL];
+    const rHeel = normalizedLandmarks[MEDIAPIPE_KEYPOINTS.RIGHT_HEEL];
 
     // plausibility checks for each leg (hysteresis streak prevents frame-to-frame dropouts)
-    const isLeftGood = checkLegPlausibility(lHip, lKnee, lAnkle, wLHip, wLKnee, wLAnk, this.prevKneeL);
+    const isLeftGood = checkLegPlausibility(
+      lHip, lKnee, lAnkle, wLHip, wLKnee, wLAnk, this.prevKneeL, lHeel, wLHeel
+    );
     if (isLeftGood) {
       this.leftStreak = Math.min(10, this.leftStreak + 1);
-      this.prevKneeL = { x: lKnee.x, y: lKnee.y };
+      this.prevKneeL = [lKnee.x, lKnee.y];
     } else {
-      this.leftStreak = Math.max(0, this.leftStreak - 2);
+      // Keep visibility through brief confidence dips instead of flashing lost.
+      this.leftStreak = Math.max(0, this.leftStreak - 1);
     }
 
-    const isRightGood = checkLegPlausibility(rHip, rKnee, rAnkle, wRHip, wRKnee, wRAnk, this.prevKneeR);
+    const isRightGood = checkLegPlausibility(
+      rHip, rKnee, rAnkle, wRHip, wRKnee, wRAnk, this.prevKneeR, rHeel, wRHeel
+    );
     if (isRightGood) {
       this.rightStreak = Math.min(10, this.rightStreak + 1);
-      this.prevKneeR = { x: rKnee.x, y: rKnee.y };
+      this.prevKneeR = [rKnee.x, rKnee.y];
     } else {
-      this.rightStreak = Math.max(0, this.rightStreak - 2);
+      this.rightStreak = Math.max(0, this.rightStreak - 1);
     }
 
     const leftVisible = this.leftStreak >= 3;
@@ -468,7 +503,7 @@ export class PoseEngine {
       this.prevLean = applyEma(rawBodyLean, this.prevLean, 0.35);
     }
 
-    return {
+    const poseState: PoseState = {
       targetKneeAngle: targetAngle,
       leftKneeAngle: angleL,
       rightKneeAngle: angleR,
@@ -485,5 +520,14 @@ export class PoseEngine {
       trackingOk,
       normalizedLandmarks,
     };
+    this.lastPoseState = poseState;
+    this.lastPoseStateTimestampMs = validTimestamp;
+    return poseState;
+  }
+
+  private getRecentPose(timestampMs: number): PoseState | null {
+    return timestampMs - this.lastPoseStateTimestampMs <= this.poseDropoutGraceMs
+      ? this.lastPoseState
+      : null;
   }
 }
