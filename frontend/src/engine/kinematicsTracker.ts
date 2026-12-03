@@ -229,19 +229,19 @@ export class KinematicsTracker {
     let leanText: string;
 
     if (data.leanDirection === "injured" && leanDeg >= 2) {
-      leanColor = "#d21404";
-      leanText = `trunk lean: ${leanDeg}° toward injured (alert: overload)`;
+      leanColor = "#f87171";
+      leanText = `Trunk lean: ${leanDeg}° toward injured · Overload`;
     } else if (data.leanDirection === "healthy") {
       if (leanDeg > 10) {
-        leanColor = "#d21404";
-        leanText = `trunk lean: ${leanDeg}° toward healthy (>10° back strain risk!)`;
+        leanColor = "#f87171";
+        leanText = `Trunk lean: ${leanDeg}° toward healthy · Excessive lean`;
       } else {
-        leanColor = "#ffdd44";
-        leanText = `trunk lean: ${leanDeg}° toward healthy (mild offload)`;
+        leanColor = "#facc15";
+        leanText = `Trunk lean: ${leanDeg}° toward healthy · Mild offload`;
       }
     } else {
-      leanColor = "#0b6623";
-      leanText = `trunk lean: ${leanDeg}° (centered/upright)`;
+      leanColor = "#4ade80";
+      leanText = `Trunk lean: ${leanDeg}° · Centered`;
     }
 
     return {

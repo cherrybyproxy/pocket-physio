@@ -174,7 +174,6 @@ function checkLegPlausibility(
 
 export class PoseEngine {
   injuredSide: "left" | "right" = "left";
-  public alpha: number = 0.35;
   private landmarker: PoseLandmarker | null = null;
   private isInitializing = false;
   private initPromise: Promise<void> | null = null;

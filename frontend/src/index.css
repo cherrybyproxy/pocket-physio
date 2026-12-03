@@ -168,20 +168,23 @@ body {
 /* ── camera view ── */
 .camera-container {
   position: relative;
-  width: 100%;
-  max-width: 1040px;
-  max-height: calc(100dvh - 165px);
-  aspect-ratio: 16 / 9;
+  width: min(100%, 1040px, max(280px, calc((100dvh - 170px) * var(--cam-aspect, 1.7778))));
+  aspect-ratio: var(--cam-aspect, 1.7778);
   background: #000000;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius);
   overflow: hidden;
-  cursor: pointer;
+  cursor: default;
   outline: none;
   transition: border-color var(--transition), box-shadow var(--transition);
   display: flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
+}
+
+.camera-container.can-click {
+  cursor: pointer;
 }
 
 .camera-container:focus,
@@ -210,6 +213,123 @@ body {
   height: 100%;
   object-fit: cover;
   pointer-events: none;
+}
+
+.fallback-hud-badge {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  padding: 5px 12px;
+  border-radius: 6px;
+  font-size: 0.76rem;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  background: rgba(18, 18, 24, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: rgba(255, 255, 255, 0.88);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  z-index: 10;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.fallback-hud-badge .status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.fallback-hud-badge .status-dot.ready {
+  background-color: #22c55e;
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.6);
+}
+
+.fallback-hud-badge .status-dot.loading {
+  background-color: #f59e0b;
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.6);
+}
+
+.camera-hud-overlay {
+  position: absolute;
+  top: 16px;
+  left: 20px;
+  right: 240px;
+  max-height: calc(100% - 32px);
+  overflow: hidden;
+  z-index: 8;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.36rem;
+  text-align: left;
+  font-size: clamp(1.25rem, 2.2vw, 1.56rem);
+  font-weight: 600;
+  line-height: 1.32;
+  color: #ffffff;
+  paint-order: stroke fill;
+  -webkit-text-stroke: 3px rgba(0, 0, 0, 0.85);
+  text-shadow: 0 2px 3px rgba(0, 0, 0, 0.9);
+}
+
+.hud-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.55rem;
+}
+
+.hud-line {
+  overflow-wrap: anywhere;
+}
+
+.hud-subline {
+  font-size: 0.88em;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.95);
+  overflow-wrap: anywhere;
+}
+
+.hud-metric-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-side-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+}
+
+.hud-side-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
+}
+
+.hud-muted {
+  color: rgba(255, 255, 255, 0.82);
+  font-weight: 500;
+}
+
+.hud-warn {
+  color: #fbbf24;
+}
+
+.hud-accent {
+  color: #89429b;
 }
 
 /* ── session controls action bar ── */
@@ -1604,10 +1724,6 @@ body {
 
 /* ── responsive ── */
 @media (max-width: 768px) {
-  .camera-container video {
-    aspect-ratio: auto;
-  }
-
   .nav-links {
     gap: 0.75rem;
   }
@@ -1635,5 +1751,23 @@ body {
 
   .split-half.streak-half {
     padding-left: 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .fallback-hud-badge {
+    top: 10px;
+    right: 10px;
+    padding: 3px 8px;
+    font-size: 0.68rem;
+  }
+
+  .camera-hud-overlay {
+    top: 38px;
+    left: 12px;
+    right: 12px;
+    max-height: calc(100% - 46px);
+    font-size: clamp(0.98rem, 3.6vw, 1.18rem);
+    gap: 0.24rem;
   }
 }

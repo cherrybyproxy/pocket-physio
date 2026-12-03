@@ -1,6 +1,6 @@
-// state machine that mirrors the calibration and tracking flow from main.py.
-// manages mode selection, auto/manual calibration, and live tracking.
-// supports keyboard shortcuts ('a', 'm', 'q', Space, Enter), canvas clicks, and on-screen controls.
+// state machine that manages calibration and live knee tracking flow.
+// supports keyboard shortcuts ('a', 'm', 'q', 'w', 't', 'f', 'p', 's', Space, Enter),
+// canvas clicks, and on-screen controls.
 
 import { useState, useRef, useCallback, useEffect } from "react";
 import { PoseEngine, type PoseState } from "../engine/poseEngine";
@@ -10,7 +10,7 @@ import SessionSummary from "./SessionSummary";
 import ShortcutsModal from "./ShortcutsModal";
 import ModeSelectModal from "./ModeSelectModal";
 import SideSelectModal from "./SideSelectModal";
-import { drawHudText, drawTargetArcGauge } from "../engine/drawUtils";
+import { drawTargetArcGauge } from "../engine/drawUtils";
 
 type TrackingMode = "watcher" | "trainer";
 type TrainerSubMode = "freestyle" | "planned";
@@ -28,6 +28,119 @@ type CalibState =
   | "tracking_mode_select"
   | "tracking"
   | "session_end";
+
+type PlannedPattern = "sequential" | "alternating";
+
+interface CalibrationFlowProps {
+  isShortcutsOpen?: boolean;
+  onOpenShortcuts?: () => void;
+  onCloseShortcuts?: () => void;
+}
+
+interface LiveHudSnapshot {
+  hasPose: boolean;
+  leftVisible: boolean;
+  rightVisible: boolean;
+  torsoVisible: boolean;
+  trackingOk: boolean;
+  leftAngle: number | null;
+  rightAngle: number | null;
+  minL: number | null;
+  maxL: number | null;
+  minR: number | null;
+  maxR: number | null;
+  currentAngle: number | null;
+  minAngle: number | null;
+  maxAngle: number | null;
+  rom: number;
+  isViolated: boolean;
+  isSideAligned: boolean;
+  injuredLoad: number;
+  healthyLoad: number;
+  leanText: string;
+  leanColor: string;
+  flexRepCount: number;
+  extRepCount: number;
+  holdTimeTenth: number;
+  targetHoldDuration: number;
+}
+
+interface SummarySnapshot {
+  injuredSide: "left" | "right";
+  minAngle: number;
+  maxAngle: number;
+  rom: number;
+  bodyLeanMax: number;
+  maxLoad: number;
+  flexReps: number;
+  extReps: number;
+  hasWatchingData: boolean;
+  hasTrainingData: boolean;
+}
+
+const CALIB_DELAY = 5; // seconds
+const SIDE_COLORS = {
+  left: "#AC3834",
+  right: "#4292C6",
+} as const;
+
+const EMPTY_HUD: LiveHudSnapshot = {
+  hasPose: false,
+  leftVisible: false,
+  rightVisible: false,
+  torsoVisible: false,
+  trackingOk: false,
+  leftAngle: null,
+  rightAngle: null,
+  minL: null,
+  maxL: null,
+  minR: null,
+  maxR: null,
+  currentAngle: null,
+  minAngle: null,
+  maxAngle: null,
+  rom: 0,
+  isViolated: false,
+  isSideAligned: true,
+  injuredLoad: 50,
+  healthyLoad: 50,
+  leanText: "",
+  leanColor: "#4ade80",
+  flexRepCount: 0,
+  extRepCount: 0,
+  holdTimeTenth: 0,
+  targetHoldDuration: 1.0,
+};
+
+function hudEqual(a: LiveHudSnapshot, b: LiveHudSnapshot): boolean {
+  return (
+    a.hasPose === b.hasPose &&
+    a.leftVisible === b.leftVisible &&
+    a.rightVisible === b.rightVisible &&
+    a.torsoVisible === b.torsoVisible &&
+    a.trackingOk === b.trackingOk &&
+    a.leftAngle === b.leftAngle &&
+    a.rightAngle === b.rightAngle &&
+    a.minL === b.minL &&
+    a.maxL === b.maxL &&
+    a.minR === b.minR &&
+    a.maxR === b.maxR &&
+    a.currentAngle === b.currentAngle &&
+    a.minAngle === b.minAngle &&
+    a.maxAngle === b.maxAngle &&
+    a.rom === b.rom &&
+    a.isViolated === b.isViolated &&
+    a.isSideAligned === b.isSideAligned &&
+    a.injuredLoad === b.injuredLoad &&
+    a.healthyLoad === b.healthyLoad &&
+    a.leanText === b.leanText &&
+    a.leanColor === b.leanColor &&
+    a.flexRepCount === b.flexRepCount &&
+    a.extRepCount === b.extRepCount &&
+    a.holdTimeTenth === b.holdTimeTenth &&
+    a.targetHoldDuration === b.targetHoldDuration
+  );
+}
 
 function getPercentile(sorted: number[], p: number): number {
   if (sorted.length === 0) return 0;
@@ -47,22 +160,12 @@ function getMedian(arr: number[]): number {
     : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-const CALIB_DELAY = 5; // seconds
-
-type PlannedPattern = "sequential" | "alternating";
-
-interface CalibrationFlowProps {
-  isShortcutsOpen?: boolean;
-  onOpenShortcuts?: () => void;
-  onCloseShortcuts?: () => void;
-}
-
 export default function CalibrationFlow({
   isShortcutsOpen: externalShortcutsOpen,
   onOpenShortcuts: externalOpenShortcuts,
   onCloseShortcuts: externalCloseShortcuts,
 }: CalibrationFlowProps = {}) {
-  const [internalShortcutsOpen, setInternalShortcutsOpen] = useState<boolean>(false);
+  const [internalShortcutsOpen, setInternalShortcutsOpen] = useState(false);
 
   const isShortcutsOpen =
     externalShortcutsOpen !== undefined
@@ -85,13 +188,20 @@ export default function CalibrationFlow({
     }
   }, [externalCloseShortcuts]);
 
+  const engineRef = useRef<PoseEngine>(new PoseEngine());
+  const trackerRef = useRef<KinematicsTracker>(new KinematicsTracker("left"));
+
   const [state, setState] = useState<CalibState>("loading");
   const [trackingMode, setTrackingMode] = useState<TrackingMode>("watcher");
   const [trainerSubMode, setTrainerSubMode] = useState<TrainerSubMode>("freestyle");
+  const [injuredSide, setInjuredSide] = useState<"left" | "right">("left");
   const [plannedTargetReps, setPlannedTargetReps] = useState<number>(5);
   const [plannedPattern, setPlannedPattern] = useState<PlannedPattern>("sequential");
+  const [targetHoldDuration, setTargetHoldDuration] = useState<number>(1.0);
+  const [countdownRemaining, setCountdownRemaining] = useState<number>(CALIB_DELAY);
+  const [canLockCalib, setCanLockCalib] = useState<boolean>(false);
 
-  // planned routine modal pop-up state
+  // planned routine & modal pop-up state
   const [showPlannedModal, setShowPlannedModal] = useState<boolean>(false);
   const [showRecalibrateModal, setShowRecalibrateModal] = useState<boolean>(false);
   const [recalibrateCountdown, setRecalibrateCountdown] = useState<number>(5);
@@ -99,16 +209,52 @@ export default function CalibrationFlow({
   const [plannedRepInput, setPlannedRepInput] = useState<string>("5");
   const [plannedDurationInput, setPlannedDurationInput] = useState<string>("1.0");
   const [plannedInputError, setPlannedInputError] = useState<string | null>(null);
-
   const [showInfoPopup, setShowInfoPopup] = useState<boolean>(false);
 
   const [engineReady, setEngineReady] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [hud, setHud] = useState<LiveHudSnapshot>(EMPTY_HUD);
+  const [summarySnapshot, setSummarySnapshot] = useState<SummarySnapshot | null>(null);
 
-  const engineRef = useRef(new PoseEngine());
-  const trackerRef = useRef(new KinematicsTracker("left"));
-  const latestPoseRef = useRef<PoseState | null>(null);
+  // calibration accumulators
+  const minL = useRef<number | null>(null);
+  const maxL = useRef<number | null>(null);
+  const minR = useRef<number | null>(null);
+  const maxR = useRef<number | null>(null);
+  const autoAnglesL = useRef<number[]>([]);
+  const autoAnglesR = useRef<number[]>([]);
+  const manualAnglesL = useRef<number[]>([]);
+  const manualAnglesR = useRef<number[]>([]);
+  const lastConfidentManualL = useRef<number | null>(null);
+  const lastConfidentManualR = useRef<number | null>(null);
+  const feedbackRef = useRef<TrackingFeedback | null>(null);
+  const lastHudRef = useRef<LiveHudSnapshot>(EMPTY_HUD);
+  const canLockRef = useRef<boolean>(false);
   const completionTriggeredRef = useRef<boolean>(false);
+  const selectedCalibSide = useRef<"left" | "right" | "both">("both");
+
+  // session tracking for summary
+  const sessionMaxLean = useRef(0);
+  const sessionMaxLoad = useRef(0);
+  const hasWatchingDataRef = useRef(false);
+  const hasTrainingDataRef = useRef(false);
+  const previousStateRef = useRef<CalibState>("tracking");
+
+  const clearAccumulators = useCallback(() => {
+    minL.current = maxL.current = minR.current = maxR.current = null;
+    autoAnglesL.current = [];
+    autoAnglesR.current = [];
+    manualAnglesL.current = [];
+    manualAnglesR.current = [];
+    lastConfidentManualL.current = null;
+    lastConfidentManualR.current = null;
+    feedbackRef.current = null;
+    lastHudRef.current = EMPTY_HUD;
+    canLockRef.current = false;
+    setCanLockCalib(false);
+    setHud(EMPTY_HUD);
+    engineRef.current.resetFilters();
+  }, []);
 
   // 5-second auto-dismiss for tracking info popup modal
   useEffect(() => {
@@ -119,18 +265,10 @@ export default function CalibrationFlow({
     return () => clearTimeout(timer);
   }, [showInfoPopup]);
 
-  // Open info popup whenever training mode is entered
-  useEffect(() => {
-    if (state === "tracking" && trackingMode === "trainer") {
-      setShowInfoPopup(true);
-    }
-  }, [state, trackingMode]);
-
   // 5-second auto-closing countdown for recalibration confirmation modal
   useEffect(() => {
     if (!showRecalibrateModal) return;
 
-    setRecalibrateCountdown(5);
     const interval = setInterval(() => {
       setRecalibrateCountdown((prev) => {
         if (prev <= 1) {
@@ -145,150 +283,25 @@ export default function CalibrationFlow({
     return () => clearInterval(interval);
   }, [showRecalibrateModal]);
 
-  const handleSavePlannedConfig = useCallback(() => {
-    const parsedReps = parseInt(plannedRepInput.trim(), 10);
-    const parsedDuration = parseFloat(plannedDurationInput.trim());
-
-    if (isNaN(parsedReps) || !Number.isInteger(parsedReps) || parsedReps < 1 || parsedReps > 99) {
-      setPlannedInputError("Target reps must be a whole number between 1 and 99.");
-      return;
-    }
-
-    if (isNaN(parsedDuration) || parsedDuration < 0.1 || parsedDuration > 30.0) {
-      setPlannedInputError("Hold duration must be a number between 0.1 and 30 seconds.");
-      return;
-    }
-
-    const roundedDuration = Math.round(parsedDuration * 10) / 10;
-    setPlannedTargetReps(parsedReps);
-    trackerRef.current.setTargetHoldDuration(roundedDuration);
-    trackerRef.current.resetPlannedStats();
-    completionTriggeredRef.current = false;
-    setPlannedInputError(null);
-    setShowPlannedModal(false);
-    setIsTrainingCompleteModal(false);
-    setTrainerSubMode("planned");
-  }, [plannedRepInput, plannedDurationInput]);
-
-  // calibration accumulators
-  const minL = useRef<number | null>(null);
-  const maxL = useRef<number | null>(null);
-  const minR = useRef<number | null>(null);
-  const maxR = useRef<number | null>(null);
-  const autoAnglesL = useRef<number[]>([]);
-  const autoAnglesR = useRef<number[]>([]);
-  const manualAnglesL = useRef<number[]>([]);
-  const manualAnglesR = useRef<number[]>([]);
-  const lastConfidentManualL = useRef<number | null>(null);
-  const lastConfidentManualR = useRef<number | null>(null);
-  const feedbackRef = useRef<TrackingFeedback | null>(null);
-  const countdownStart = useRef<number>(0);
-  const selectedCalibSide = useRef<"left" | "right" | "both">("both");
-
-  // session tracking for summary
-  const sessionMaxLean = useRef(0);
-  const sessionMaxLoad = useRef(0);
-  const hasWatchingDataRef = useRef(false);
-  const hasTrainingDataRef = useRef(false);
-  const previousStateRef = useRef<CalibState>("tracking");
-
-  // reset all session and calibration state back to mode selection screen
-  const resetSession = useCallback(() => {
-    handleCloseShortcuts();
-    setShowRecalibrateModal(false);
-    minL.current = maxL.current = minR.current = maxR.current = null;
-    autoAnglesL.current = [];
-    autoAnglesR.current = [];
-    manualAnglesL.current = [];
-    manualAnglesR.current = [];
-    lastConfidentManualL.current = null;
-    lastConfidentManualR.current = null;
-    feedbackRef.current = null;
-    engineRef.current.resetFilters();
-    sessionMaxLean.current = 0;
-    sessionMaxLoad.current = 0;
-    hasWatchingDataRef.current = false;
-    hasTrainingDataRef.current = false;
-    setShowPlannedModal(false);
-    setPlannedInputError(null);
-    trackerRef.current.updateLimits(null, null);
-    trackerRef.current.resetRepStats();
-    setState("mode_select");
-  }, [handleCloseShortcuts]);
-
-  // start auto calibration flow — automatically measures both legs
-  const startAutoCalib = useCallback(() => {
-    handleCloseShortcuts();
-    countdownStart.current = performance.now();
-    minL.current = maxL.current = minR.current = maxR.current = null;
-    autoAnglesL.current = [];
-    autoAnglesR.current = [];
-    manualAnglesL.current = [];
-    manualAnglesR.current = [];
-    lastConfidentManualL.current = null;
-    lastConfidentManualR.current = null;
-    feedbackRef.current = null;
-    engineRef.current.resetFilters();
-    engineRef.current.alpha = 0.6; // faster response during calibration
-    setState("auto_calibrate_countdown");
-  }, [handleCloseShortcuts]);
-
-  // start manual calibration flow - prompts side selection modal
-  const startManualCalib = useCallback(() => {
-    handleCloseShortcuts();
-    minL.current = maxL.current = minR.current = maxR.current = null;
-    autoAnglesL.current = [];
-    autoAnglesR.current = [];
-    manualAnglesL.current = [];
-    manualAnglesR.current = [];
-    lastConfidentManualL.current = null;
-    lastConfidentManualR.current = null;
-    feedbackRef.current = null;
-    engineRef.current.resetFilters();
-    setState("side_select");
-  }, [handleCloseShortcuts]);
-
-  // handle side chosen for manual calibration
-  const handleSideChosen = useCallback((side: "left" | "right" | "both") => {
-    selectedCalibSide.current = side;
-    minL.current = maxL.current = minR.current = maxR.current = null;
-    autoAnglesL.current = [];
-    autoAnglesR.current = [];
-    manualAnglesL.current = [];
-    manualAnglesR.current = [];
-    lastConfidentManualL.current = null;
-    lastConfidentManualR.current = null;
-    feedbackRef.current = null;
-    engineRef.current.resetFilters();
-
-    if (side === "left") {
-      engineRef.current.injuredSide = "left";
-      trackerRef.current.injuredSide = "left";
-      setState("manual_min_l");
-    } else if (side === "right") {
-      engineRef.current.injuredSide = "right";
-      trackerRef.current.injuredSide = "right";
-      setState("manual_min_r");
-    } else {
-      setState("manual_min_l");
-    }
-  }, []);
-
-  // reliable countdown timer effect
+  // auto-calibration countdown timer
   useEffect(() => {
     if (state !== "auto_calibrate_countdown") return;
 
     const interval = setInterval(() => {
-      const elapsed = (performance.now() - countdownStart.current) / 1000;
-      if (elapsed >= CALIB_DELAY) {
-        setState("auto_calibrate");
-      }
-    }, 100);
+      setCountdownRemaining((prev) => {
+        if (prev <= 1) {
+          clearInterval(interval);
+          setState("auto_calibrate");
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
 
     return () => clearInterval(interval);
   }, [state]);
 
-  // initialize the mediapipe engine on mount
+  // initialize the MediaPipe engine on mount
   useEffect(() => {
     let mounted = true;
     engineRef.current
@@ -314,14 +327,154 @@ export default function CalibrationFlow({
     };
   }, []);
 
+  const openRecalibrateModal = useCallback(() => {
+    setRecalibrateCountdown(5);
+    setShowRecalibrateModal(true);
+  }, []);
+
+  const openPlannedModal = useCallback((isComplete = false) => {
+    setIsTrainingCompleteModal(isComplete);
+    setPlannedInputError(null);
+    setShowPlannedModal(true);
+  }, []);
+
+  const enterTracking = useCallback((mode: TrackingMode) => {
+    setTrackingMode(mode);
+    setState("tracking");
+    if (mode === "trainer") {
+      setShowInfoPopup(true);
+    } else {
+      setShowInfoPopup(false);
+    }
+  }, []);
+
+  const resetSession = useCallback(() => {
+    handleCloseShortcuts();
+    setShowRecalibrateModal(false);
+    setShowInfoPopup(false);
+    setShowPlannedModal(false);
+    setIsTrainingCompleteModal(false);
+    setPlannedInputError(null);
+    setSummarySnapshot(null);
+    clearAccumulators();
+    sessionMaxLean.current = 0;
+    sessionMaxLoad.current = 0;
+    hasWatchingDataRef.current = false;
+    hasTrainingDataRef.current = false;
+    trackerRef.current.updateLimits(null, null);
+    trackerRef.current.resetRepStats();
+    setState("mode_select");
+  }, [handleCloseShortcuts, clearAccumulators]);
+
+  const startAutoCalib = useCallback(() => {
+    handleCloseShortcuts();
+    clearAccumulators();
+    setCountdownRemaining(CALIB_DELAY);
+    setState("auto_calibrate_countdown");
+  }, [handleCloseShortcuts, clearAccumulators]);
+
+  const startManualCalib = useCallback(() => {
+    handleCloseShortcuts();
+    clearAccumulators();
+    setState("side_select");
+  }, [handleCloseShortcuts, clearAccumulators]);
+
+  const handleSideChosen = useCallback(
+    (side: "left" | "right" | "both") => {
+      selectedCalibSide.current = side;
+      clearAccumulators();
+
+      if (side === "left") {
+        engineRef.current.injuredSide = "left";
+        trackerRef.current.injuredSide = "left";
+        setInjuredSide("left");
+        setState("manual_min_l");
+      } else if (side === "right") {
+        engineRef.current.injuredSide = "right";
+        trackerRef.current.injuredSide = "right";
+        setInjuredSide("right");
+        setState("manual_min_r");
+      } else {
+        setState("manual_min_l");
+      }
+    },
+    [clearAccumulators]
+  );
+
+  const openSummary = useCallback(
+    (fromState: CalibState) => {
+      const tracker = trackerRef.current;
+      const injMin = tracker.injuredSide === "left" ? minL.current : minR.current;
+      const injMax = tracker.injuredSide === "left" ? maxL.current : maxR.current;
+      if (injMin === null || injMax === null) {
+        resetSession();
+        return;
+      }
+
+      previousStateRef.current = fromState;
+      setShowInfoPopup(false);
+      setSummarySnapshot({
+        injuredSide: tracker.injuredSide,
+        minAngle: Math.round(injMin),
+        maxAngle: Math.round(injMax),
+        rom: Math.round(Math.max(0, injMax - injMin)),
+        bodyLeanMax: Math.round(sessionMaxLean.current),
+        maxLoad: Math.round(sessionMaxLoad.current),
+        flexReps: tracker.flexRepCount,
+        extReps: tracker.extRepCount,
+        hasWatchingData: hasWatchingDataRef.current,
+        hasTrainingData: hasTrainingDataRef.current,
+      });
+      setState("session_end");
+    },
+    [resetSession]
+  );
+
+  const handleSavePlannedConfig = useCallback(() => {
+    const parsedReps = parseInt(plannedRepInput.trim(), 10);
+    const parsedDuration = parseFloat(plannedDurationInput.trim());
+
+    if (isNaN(parsedReps) || !Number.isInteger(parsedReps) || parsedReps < 1 || parsedReps > 99) {
+      setPlannedInputError("Target reps must be a whole number between 1 and 99.");
+      return;
+    }
+
+    if (isNaN(parsedDuration) || parsedDuration < 0.1 || parsedDuration > 30.0) {
+      setPlannedInputError("Hold duration must be a number between 0.1 and 30 seconds.");
+      return;
+    }
+
+    const roundedDuration = Math.round(parsedDuration * 10) / 10;
+    setPlannedTargetReps(parsedReps);
+    setTargetHoldDuration(roundedDuration);
+    trackerRef.current.setTargetHoldDuration(roundedDuration);
+    trackerRef.current.resetPlannedStats();
+    completionTriggeredRef.current = false;
+    setPlannedInputError(null);
+    setShowPlannedModal(false);
+    setIsTrainingCompleteModal(false);
+    setTrainerSubMode("planned");
+  }, [plannedRepInput, plannedDurationInput]);
+
+  const finishCalibration = useCallback(
+    (side: "left" | "right", injMin: number, injMax: number) => {
+      engineRef.current.injuredSide = side;
+      engineRef.current.resetFilters();
+      trackerRef.current.injuredSide = side;
+      trackerRef.current.updateLimits(injMin, injMax);
+      setInjuredSide(side);
+      sessionMaxLean.current = 0;
+      sessionMaxLoad.current = 0;
+      canLockRef.current = false;
+      setCanLockCalib(false);
+      setState("tracking_mode_select");
+    },
+    []
+  );
+
   // advance / lock step handler (shared by click, on-screen button, and keyboard)
   const handleLockOrAdvance = useCallback(() => {
-    const engine = engineRef.current;
-    const tracker = trackerRef.current;
-
-    if (state === "mode_select") {
-      startAutoCalib();
-    } else if (state === "auto_calibrate") {
+    if (state === "auto_calibrate") {
       if (
         minL.current === null ||
         maxL.current === null ||
@@ -333,18 +486,10 @@ export default function CalibrationFlow({
 
       const romL = maxL.current - minL.current;
       const romR = maxR.current - minR.current;
-      engine.injuredSide = romL < romR ? "left" : "right";
-      engine.alpha = 0.25;
-      engine.resetFilters();
-
-      const injMin = engine.injuredSide === "left" ? minL.current : minR.current;
-      const injMax = engine.injuredSide === "left" ? maxL.current : maxR.current;
-
-      tracker.injuredSide = engine.injuredSide;
-      tracker.updateLimits(injMin, injMax);
-      sessionMaxLean.current = 0;
-      sessionMaxLoad.current = 0;
-      setState("tracking_mode_select");
+      const chosenSide = romL < romR ? "left" : "right";
+      const injMin = chosenSide === "left" ? minL.current : minR.current;
+      const injMax = chosenSide === "left" ? maxL.current : maxR.current;
+      finishCalibration(chosenSide, injMin, injMax);
     } else if (state === "manual_min_l") {
       const angle =
         manualAnglesL.current.length >= 8
@@ -354,6 +499,8 @@ export default function CalibrationFlow({
       minL.current = angle;
       manualAnglesL.current = [];
       lastConfidentManualL.current = null;
+      canLockRef.current = false;
+      setCanLockCalib(false);
       setState("manual_max_l");
     } else if (state === "manual_max_l") {
       const angle =
@@ -364,17 +511,12 @@ export default function CalibrationFlow({
       maxL.current = angle;
       manualAnglesL.current = [];
       lastConfidentManualL.current = null;
+      canLockRef.current = false;
+      setCanLockCalib(false);
 
       if (selectedCalibSide.current === "left") {
         if (minL.current === null || maxL.current === null) return;
-        engine.injuredSide = "left";
-        engine.alpha = 0.25;
-        engine.resetFilters();
-        tracker.injuredSide = "left";
-        tracker.updateLimits(minL.current, maxL.current);
-        sessionMaxLean.current = 0;
-        sessionMaxLoad.current = 0;
-        setState("tracking_mode_select");
+        finishCalibration("left", minL.current, maxL.current);
       } else {
         setState("manual_min_r");
       }
@@ -387,6 +529,8 @@ export default function CalibrationFlow({
       minR.current = angle;
       manualAnglesR.current = [];
       lastConfidentManualR.current = null;
+      canLockRef.current = false;
+      setCanLockCalib(false);
       setState("manual_max_r");
     } else if (state === "manual_max_r") {
       const angle =
@@ -397,17 +541,12 @@ export default function CalibrationFlow({
       maxR.current = angle;
       manualAnglesR.current = [];
       lastConfidentManualR.current = null;
+      canLockRef.current = false;
+      setCanLockCalib(false);
 
       if (selectedCalibSide.current === "right") {
         if (minR.current === null || maxR.current === null) return;
-        engine.injuredSide = "right";
-        engine.alpha = 0.25;
-        engine.resetFilters();
-        tracker.injuredSide = "right";
-        tracker.updateLimits(minR.current, maxR.current);
-        sessionMaxLean.current = 0;
-        sessionMaxLoad.current = 0;
-        setState("tracking_mode_select");
+        finishCalibration("right", minR.current, maxR.current);
       } else {
         if (
           minL.current === null ||
@@ -420,33 +559,37 @@ export default function CalibrationFlow({
 
         const romL = maxL.current - minL.current;
         const romR = maxR.current - minR.current;
-        engine.injuredSide = romL < romR ? "left" : "right";
-        engine.alpha = 0.25;
-        engine.resetFilters();
-
-        const injMin = engine.injuredSide === "left" ? minL.current : minR.current;
-        const injMax = engine.injuredSide === "left" ? maxL.current : maxR.current;
-        tracker.injuredSide = engine.injuredSide;
-        tracker.updateLimits(injMin, injMax);
-        sessionMaxLean.current = 0;
-        sessionMaxLoad.current = 0;
-        setState("tracking_mode_select");
+        const chosenSide = romL < romR ? "left" : "right";
+        const injMin = chosenSide === "left" ? minL.current : minR.current;
+        const injMax = chosenSide === "left" ? maxL.current : maxR.current;
+        finishCalibration(chosenSide, injMin, injMax);
       }
     } else if (state === "tracking_mode_select") {
-      setState("tracking");
-      setShowInfoPopup(true);
-    } else if (state === "tracking") {
-      return;
+      enterTracking("watcher");
     }
-  }, [state, startAutoCalib]);
+  }, [state, finishCalibration, enterTracking]);
 
   // keyboard handler for mode selection & step locking
   useEffect(() => {
     function handleKey(e: KeyboardEvent) {
-      if (showPlannedModal) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
-      // handle shortcuts inside recalibration confirmation modal
+      if (showPlannedModal) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setShowPlannedModal(false);
+          setIsTrainingCompleteModal(false);
+          setPlannedInputError(null);
+        }
+        return;
+      }
+
+      if (showInfoPopup && e.key === "Escape") {
+        e.preventDefault();
+        setShowInfoPopup(false);
+        return;
+      }
+
       if (showRecalibrateModal) {
         if (e.key === "q" || e.key === "Q" || e.key === "y" || e.key === "Y" || e.key === "Enter") {
           e.preventDefault();
@@ -470,9 +613,7 @@ export default function CalibrationFlow({
       if (state === "mode_select") {
         if (e.key === "q" || e.key === "Q") {
           resetSession();
-          return;
-        }
-        if (e.key === "a" || e.key === "A") {
+        } else if (e.key === "a" || e.key === "A") {
           startAutoCalib();
         } else if (e.key === "m" || e.key === "M") {
           startManualCalib();
@@ -480,107 +621,83 @@ export default function CalibrationFlow({
       } else if (state === "side_select") {
         if (e.key === "q" || e.key === "Q") {
           setState("mode_select");
-          return;
-        }
-        if (e.key === "l" || e.key === "L") {
+        } else if (e.key === "l" || e.key === "L") {
           handleSideChosen("left");
-          return;
-        }
-        if (e.key === "r" || e.key === "R") {
+        } else if (e.key === "r" || e.key === "R") {
           handleSideChosen("right");
-          return;
-        }
-        if (e.key === "b" || e.key === "B") {
+        } else if (e.key === "b" || e.key === "B") {
           handleSideChosen("both");
-          return;
         }
       } else if (state === "tracking_mode_select") {
         if (e.key === "q" || e.key === "Q") {
           resetSession();
-          return;
-        }
-        if (e.key === "w" || e.key === "W") {
-          setTrackingMode("watcher");
-          setState("tracking");
-          setShowInfoPopup(true);
+        } else if (e.key === "w" || e.key === "W") {
+          enterTracking("watcher");
         } else if (e.key === "t" || e.key === "T") {
-          setTrackingMode("trainer");
-          setState("tracking");
-          setShowInfoPopup(true);
+          enterTracking("trainer");
         } else if (e.key === "s" || e.key === "S") {
-          previousStateRef.current = "tracking_mode_select";
-          setState("session_end");
+          openSummary("tracking_mode_select");
         } else if (e.key === " " || e.key === "Enter" || e.key === "c" || e.key === "C") {
           e.preventDefault();
           handleLockOrAdvance();
         }
-      } else if (
-        state === "auto_calibrate_countdown" ||
-        state === "auto_calibrate"
-      ) {
+      } else if (state === "auto_calibrate_countdown" || state === "auto_calibrate") {
         if (e.key === "q" || e.key === "Q") {
           resetSession();
-          return;
-        }
-        if (e.key === "m" || e.key === "M") {
+        } else if (e.key === "m" || e.key === "M") {
           startManualCalib();
-          return;
-        }
-        if (e.key === " " || e.key === "Enter" || e.key === "c" || e.key === "C") {
+        } else if (e.key === " " || e.key === "Enter" || e.key === "c" || e.key === "C") {
           e.preventDefault();
           handleLockOrAdvance();
         }
       } else if (state.startsWith("manual_")) {
         if (e.key === "q" || e.key === "Q") {
           resetSession();
-          return;
-        }
-        if (e.key === "a" || e.key === "A") {
+        } else if (e.key === "a" || e.key === "A") {
           startAutoCalib();
-          return;
-        }
-        if (e.key === " " || e.key === "Enter" || e.key === "c" || e.key === "C") {
+        } else if (e.key === " " || e.key === "Enter" || e.key === "c" || e.key === "C") {
           e.preventDefault();
           handleLockOrAdvance();
         }
       } else if (state === "tracking") {
         if (e.key === "q" || e.key === "Q") {
-          setShowRecalibrateModal(true);
-          return;
-        }
-        if (e.key === "w" || e.key === "W") {
-          setTrackingMode("watcher");
+          openRecalibrateModal();
+        } else if (e.key === "w" || e.key === "W") {
+          enterTracking("watcher");
         } else if (e.key === "t" || e.key === "T") {
-          setTrackingMode("trainer");
+          enterTracking("trainer");
         } else if (e.key === "f" || e.key === "F") {
           setTrainerSubMode("freestyle");
         } else if (e.key === "p" || e.key === "P") {
           setTrackingMode("trainer");
-          setShowPlannedModal(true);
+          openPlannedModal(false);
         } else if (e.key === "s" || e.key === "S") {
-          previousStateRef.current = "tracking";
-          setState("session_end");
+          openSummary("tracking");
         }
       }
     }
 
     window.addEventListener("keydown", handleKey);
     return () => window.removeEventListener("keydown", handleKey);
-  }, [state, showPlannedModal, showRecalibrateModal, startAutoCalib, startManualCalib, handleSideChosen, handleLockOrAdvance, resetSession]);
+  }, [
+    state,
+    showPlannedModal,
+    showInfoPopup,
+    showRecalibrateModal,
+    startAutoCalib,
+    startManualCalib,
+    handleSideChosen,
+    handleLockOrAdvance,
+    enterTracking,
+    openSummary,
+    openRecalibrateModal,
+    openPlannedModal,
+    resetSession,
+  ]);
 
-  // per-frame callback: update calibration accumulators and run tracking evaluation
+  // per-frame callback: update calibration accumulators, tracking evaluation, and HUD snapshot
   const onFrame = useCallback(
     (pose: PoseState | null) => {
-      latestPoseRef.current = pose;
-
-      // advance countdown -> auto_calibrate
-      if (state === "auto_calibrate_countdown") {
-        if (performance.now() - countdownStart.current >= CALIB_DELAY * 1000) {
-          setState("auto_calibrate");
-        }
-        return;
-      }
-
       if (state === "auto_calibrate" && pose) {
         if (pose.leftVisible && !isNaN(pose.leftKneeAngle)) {
           autoAnglesL.current.push(pose.leftKneeAngle);
@@ -603,10 +720,8 @@ export default function CalibrationFlow({
       }
 
       if (state.startsWith("manual_")) {
-        const calibratingLeft =
-          state === "manual_min_l" || state === "manual_max_l";
-        const calibratingRight =
-          state === "manual_min_r" || state === "manual_max_r";
+        const calibratingLeft = state === "manual_min_l" || state === "manual_max_l";
+        const calibratingRight = state === "manual_min_r" || state === "manual_max_r";
 
         if (calibratingLeft && pose && pose.leftVisible && !isNaN(pose.leftKneeAngle)) {
           lastConfidentManualL.current = pose.leftKneeAngle;
@@ -655,21 +770,13 @@ export default function CalibrationFlow({
                 tracker.allowedMovement = "both";
                 if (!completionTriggeredRef.current) {
                   completionTriggeredRef.current = true;
-                  setIsTrainingCompleteModal(true);
-                  setShowPlannedModal(true);
+                  openPlannedModal(true);
                 }
               } else if (plannedPattern === "sequential") {
-                if (!flexDone) {
-                  tracker.allowedMovement = "flexion";
-                } else if (!extDone) {
-                  tracker.allowedMovement = "extension";
-                }
+                tracker.allowedMovement = !flexDone ? "flexion" : "extension";
               } else {
-                if (fb.flexRepCount <= fb.extRepCount) {
-                  tracker.allowedMovement = "flexion";
-                } else {
-                  tracker.allowedMovement = "extension";
-                }
+                tracker.allowedMovement =
+                  fb.flexRepCount <= fb.extRepCount ? "flexion" : "extension";
               }
             } else {
               tracker.allowedMovement = "both";
@@ -677,383 +784,103 @@ export default function CalibrationFlow({
           }
         }
       }
+
+      // update lock button readiness when needed
+      let nextCanLock = false;
+      if (state === "auto_calibrate") {
+        nextCanLock =
+          minL.current !== null &&
+          maxL.current !== null &&
+          minR.current !== null &&
+          maxR.current !== null;
+      } else if (state === "manual_min_l" || state === "manual_max_l") {
+        nextCanLock =
+          manualAnglesL.current.length >= 8 || lastConfidentManualL.current !== null;
+      } else if (state === "manual_min_r" || state === "manual_max_r") {
+        nextCanLock =
+          manualAnglesR.current.length >= 8 || lastConfidentManualR.current !== null;
+      }
+      if (nextCanLock !== canLockRef.current) {
+        canLockRef.current = nextCanLock;
+        setCanLockCalib(nextCanLock);
+      }
+
+      // build display snapshot and only update React state when visible values change
+      const fb = state === "tracking" ? feedbackRef.current : null;
+      const leftVisible = Boolean(pose && pose.leftVisible && !isNaN(pose.leftKneeAngle));
+      const rightVisible = Boolean(pose && pose.rightVisible && !isNaN(pose.rightKneeAngle));
+
+      const nextHud: LiveHudSnapshot = {
+        hasPose: pose !== null,
+        leftVisible,
+        rightVisible,
+        torsoVisible: Boolean(pose?.torsoVisible),
+        trackingOk: Boolean(pose?.trackingOk),
+        leftAngle: leftVisible ? Math.round(pose!.leftKneeAngle) : null,
+        rightAngle: rightVisible ? Math.round(pose!.rightKneeAngle) : null,
+        minL: minL.current !== null ? Math.round(minL.current) : null,
+        maxL: maxL.current !== null ? Math.round(maxL.current) : null,
+        minR: minR.current !== null ? Math.round(minR.current) : null,
+        maxR: maxR.current !== null ? Math.round(maxR.current) : null,
+        currentAngle: fb ? Math.round(fb.currentAngle) : null,
+        minAngle: fb ? Math.round(fb.minAngle) : null,
+        maxAngle: fb ? Math.round(fb.maxAngle) : null,
+        rom: fb ? Math.round(fb.rom) : 0,
+        isViolated: fb ? fb.isViolated : false,
+        isSideAligned: fb ? fb.isSideAligned : true,
+        injuredLoad: fb ? fb.injuredLoad : 50,
+        healthyLoad: fb ? fb.healthyLoad : 50,
+        leanText: fb ? fb.leanText : "",
+        leanColor: fb ? fb.leanColor : "#4ade80",
+        flexRepCount: fb ? fb.flexRepCount : 0,
+        extRepCount: fb ? fb.extRepCount : 0,
+        holdTimeTenth: fb ? Math.round(fb.holdTime * 10) : 0,
+        targetHoldDuration: fb ? fb.targetHoldDuration : trackerRef.current.targetHoldDuration,
+      };
+
+      if (!hudEqual(lastHudRef.current, nextHud)) {
+        lastHudRef.current = nextHud;
+        setHud(nextHud);
+      }
     },
-    [state, trackingMode, trainerSubMode, plannedTargetReps, plannedPattern]
+    [
+      state,
+      trackingMode,
+      trainerSubMode,
+      plannedTargetReps,
+      plannedPattern,
+      openPlannedModal,
+    ]
   );
 
-  // hud renderer — draws text on the canvas overlay based on current state.
+  // canvas renderer — draws only the knee-anchored target arc gauge in trainer mode
   const renderHud = useCallback(
     (
       ctx: CanvasRenderingContext2D,
       pose: PoseState | null,
-      _width: number,
+      width: number,
       height: number
     ) => {
-      const anglesValid = pose !== null;
-      // account for letterboxing/pillarboxing caused by object-fit: cover on 16:9 container
-      const cropTop = Math.max(0, (height - _width * (9 / 16)) / 2);
-      const cropLeft = Math.max(0, (_width - height * (16 / 9)) / 2);
-      const visibleW = _width - 2 * cropLeft;
-      const visibleH = height - 2 * cropTop;
+      if (state !== "tracking" || trackingMode !== "trainer") return;
+      const fb = feedbackRef.current;
+      if (!pose || !pose.trackingOk || !fb || !pose.normalizedLandmarks) return;
 
-      const hudScale = Math.min(visibleH / 720, visibleW / 1280);
-      const fontSize = Math.max(15, Math.round(24 * hudScale));
-      const lineGap = Math.round(fontSize * 1.35);
-
-      // Safe top-left origin: always on the left, never clipped off-screen
-      const leftX = Math.round(cropLeft + 24 * hudScale);
-      let y = Math.round(cropTop + 24 * hudScale);
-
-      if (state === "mode_select") {
-        // Presented in welcome pop-up modal; no canvas HUD text needed
-      } else if (state === "auto_calibrate_countdown") {
-        const elapsed = (performance.now() - countdownStart.current) / 1000;
-        const remaining = Math.max(0, Math.ceil(CALIB_DELAY - elapsed));
-        drawHudText(
-          ctx,
-          `Face camera frontal. Calibration begins in ${remaining}s`,
-          leftX,
-          y,
-          "#ffaa00",
-          fontSize
-        );
-      } else if (state === "auto_calibrate") {
-        const leftValid = anglesValid && pose.leftVisible && !isNaN(pose.leftKneeAngle);
-        const rightValid = anglesValid && pose.rightVisible && !isNaN(pose.rightKneeAngle);
-
-        let autoInstruction = "Move both legs through full ROM.";
-        if (!leftValid && !rightValid) {
-          autoInstruction += " Ensure legs are visible.";
-        } else if (!leftValid) {
-          autoInstruction += " Ensure left leg is visible.";
-        } else if (!rightValid) {
-          autoInstruction += " Ensure right leg is visible.";
-        }
-
-        drawHudText(
-          ctx,
-          autoInstruction,
-          leftX,
-          y,
-          "#ffffff",
-          fontSize
-        );
-        y += lineGap;
-
-        const lLine1 = leftValid
-          ? `LEFT:  curr: ${Math.round(pose.leftKneeAngle)}°`
-          : "LEFT:  curr: --°";
-        const lLine2 = leftValid
-          ? minL.current !== null
-            ? `rom: ${Math.round(maxL.current! - minL.current)}° (min ${Math.round(minL.current)}° | max ${Math.round(maxL.current!)}°)`
-            : "move through ROM"
-          : "";
-
-        const rLine1 = rightValid
-          ? `RIGHT: curr: ${Math.round(pose.rightKneeAngle)}°`
-          : "RIGHT: curr: --°";
-        const rLine2 = rightValid
-          ? minR.current !== null
-            ? `rom: ${Math.round(maxR.current! - minR.current)}° (min ${Math.round(minR.current)}° | max ${Math.round(maxR.current!)}°)`
-            : "move through ROM"
-          : "";
-
-        drawHudText(ctx, lLine1 + (lLine2 ? ` | ${lLine2}` : ""), leftX, y, "#AC3834", fontSize);
-        y += lineGap;
-        drawHudText(ctx, rLine1 + (rLine2 ? ` | ${rLine2}` : ""), leftX, y, "#4292C6", fontSize);
-        y += lineGap;
-      } else if (state === "manual_min_l") {
-        const leftValid = anglesValid && pose.leftVisible && !isNaN(pose.leftKneeAngle);
-        const instruction = leftValid
-          ? "Straighten left leg; keep the leg side-on to camera."
-          : "Straighten left leg; keep it side-on and visible.";
-        drawHudText(
-          ctx,
-          instruction,
-          leftX,
-          y,
-          "#ffffff",
-          fontSize
-        );
-        y += lineGap;
-        const lStr = leftValid
-          ? `LEFT: curr: ${Math.round(pose.leftKneeAngle)}°`
-          : "LEFT: curr: --°";
-        drawHudText(ctx, lStr, leftX, y, "#AC3834", fontSize);
-      } else if (state === "manual_max_l") {
-        const leftValid = anglesValid && pose.leftVisible && !isNaN(pose.leftKneeAngle);
-        const instruction = leftValid
-          ? "Bend left knee; keep the leg side-on to camera."
-          : "Bend left knee; keep the leg side-on and visible.";
-        drawHudText(
-          ctx,
-          instruction,
-          leftX,
-          y,
-          "#ffffff",
-          fontSize
-        );
-        y += lineGap;
-        const lStr = leftValid
-          ? `LEFT: curr: ${Math.round(pose.leftKneeAngle)}°`
-          : "LEFT: curr: --°";
-        drawHudText(ctx, lStr, leftX, y, "#AC3834", fontSize);
-      } else if (state === "manual_min_r") {
-        const rightValid = anglesValid && pose.rightVisible && !isNaN(pose.rightKneeAngle);
-        const instruction = rightValid
-          ? "Straighten right leg; keep the leg side-on to camera."
-          : "Straighten right leg; keep it side-on and visible.";
-        drawHudText(
-          ctx,
-          instruction,
-          leftX,
-          y,
-          "#ffffff",
-          fontSize
-        );
-        y += lineGap;
-        const rStr = rightValid
-          ? `RIGHT: curr: ${Math.round(pose.rightKneeAngle)}°`
-          : "RIGHT: curr: --°";
-        drawHudText(ctx, rStr, leftX, y, "#4292C6", fontSize);
-      } else if (state === "manual_max_r") {
-        const rightValid = anglesValid && pose.rightVisible && !isNaN(pose.rightKneeAngle);
-        const instruction = rightValid
-          ? "Bend right knee; keep the leg side-on to camera."
-          : "Bend right knee; keep the leg side-on and visible.";
-        drawHudText(
-          ctx,
-          instruction,
-          leftX,
-          y,
-          "#ffffff",
-          fontSize
-        );
-        y += lineGap;
-        const rStr = rightValid
-          ? `RIGHT: curr: ${Math.round(pose.rightKneeAngle)}°`
-          : "RIGHT: curr: --°";
-        drawHudText(ctx, rStr, leftX, y, "#4292C6", fontSize);
-      } else if (state === "tracking_mode_select") {
-        drawHudText(
-          ctx,
-          "Calibration Complete! Select Tracking Mode:",
-          leftX,
-          y,
-          "#89429b",
-          fontSize
-        );
-        y += lineGap;
-        drawHudText(
-          ctx,
-          "Movement Watcher (Monitors Trunk Lean & Weight Offloading) [W]",
-          leftX,
-          y,
-          "#ffffff",
-          fontSize
-        );
-        y += lineGap;
-        drawHudText(
-          ctx,
-          "Movement Trainer (Target ROM Arcs, Reps & Holds) [T]",
-          leftX,
-          y,
-          "#ffffff",
-          fontSize
-        );
-      } else if (state === "tracking") {
-        const tracker = trackerRef.current;
-        const sideX = leftX;
-        const sideColor = tracker.injuredSide === "left" ? "#AC3834" : "#4292C6";
-        const modeTitle = trackingMode === "watcher" ? "Movement Watcher" : "Movement Trainer";
-        const modeColor = "#ffffff";
-
-        drawHudText(
-          ctx,
-          modeTitle,
-          sideX,
-          y,
-          modeColor,
-          fontSize
-        );
-        y += lineGap;
-
-        const fb = feedbackRef.current;
-
-        if (anglesValid && fb && pose) {
-          const romPct = fb.rom > 0
-            ? Math.max(0, Math.min(100, Math.round(((fb.currentAngle - fb.minAngle) / fb.rom) * 100)))
-            : 0;
-
-          if (trackingMode === "watcher") {
-            // Movement Watcher Mode: Posture safety, trunk lean, weight offloading
-            const angleColor = fb.isViolated ? "#89429b" : sideColor;
-            drawHudText(
-              ctx,
-              `curr: ${Math.round(fb.currentAngle)}° (${romPct}% of ROM) | min: ${Math.round(fb.minAngle)}° | max: ${Math.round(fb.maxAngle)}°`,
-              sideX,
-              y,
-              angleColor,
-              fontSize
-            );
-            y += lineGap;
-
-            if (pose.torsoVisible) {
-              drawHudText(
-                ctx,
-                `load: ${fb.injuredLoad}% injured | ${fb.healthyLoad}% healthy`,
-                sideX,
-                y,
-                "#ffdd44",
-                fontSize
-              );
-              y += lineGap;
-              drawHudText(ctx, fb.leanText, sideX, y, fb.leanColor, fontSize);
-            } else {
-              drawHudText(
-                ctx,
-                "Trunk lean & load need your torso in frame",
-                sideX,
-                y,
-                "#ffaa00",
-                fontSize
-              );
-            }
-          } else {
-            // Movement Trainer Mode: Target ROM Arc, Reps, Holds & Safety Disclaimer
-            if (!fb.isSideAligned) {
-              drawHudText(
-                ctx,
-                "Turn 90° sideways to the camera",
-                sideX,
-                y,
-                "#89429b",
-                fontSize
-              );
-              y += lineGap;
-            }
-            if (pose.normalizedLandmarks) {
-              ctx.save();
-              ctx.translate(_width, 0);
-              ctx.scale(-1, 1);
-              drawTargetArcGauge(
-                ctx,
-                pose.normalizedLandmarks,
-                _width,
-                height,
-                tracker.injuredSide,
-                fb.currentAngle,
-                fb.minAngle,
-                fb.maxAngle
-              );
-              ctx.restore();
-            }
-
-            if (trainerSubMode === "planned") {
-              const flexDone = fb.flexRepCount >= plannedTargetReps;
-              const extDone = fb.extRepCount >= plannedTargetReps;
-              const isComplete = flexDone && extDone;
-
-              if (isComplete) {
-                drawHudText(
-                  ctx,
-                  `Planned Routine Complete! (${plannedTargetReps} Flexion + ${plannedTargetReps} Extension reps)`,
-                  sideX,
-                  y,
-                  sideColor,
-                  fontSize
-                );
-                y += lineGap;
-              } else if (plannedPattern === "sequential") {
-                if (!flexDone) {
-                  drawHudText(
-                    ctx,
-                    `curr: ${Math.round(fb.currentAngle)}° (${romPct}% ROM) | Flex Goal: ${fb.flexRepCount ?? 0} / ${plannedTargetReps} reps | hold: ${fb.holdTime.toFixed(1)}s / ${fb.targetHoldDuration.toFixed(1)}s`,
-                    sideX,
-                    y,
-                    sideColor,
-                    fontSize
-                  );
-                  y += lineGap;
-                  drawHudText(
-                    ctx,
-                    `Bend knee to flexion target & hold ${fb.targetHoldDuration}s. Return past 50% ROM to reset.`,
-                    sideX,
-                    y,
-                    "#ffffff",
-                    Math.round(fontSize * 0.85)
-                  );
-                  y += lineGap;
-                } else {
-                  drawHudText(
-                    ctx,
-                    `curr: ${Math.round(fb.currentAngle)}° (${romPct}% ROM) | Ext Goal: ${fb.extRepCount ?? 0} / ${plannedTargetReps} reps | hold: ${fb.holdTime.toFixed(1)}s / ${fb.targetHoldDuration.toFixed(1)}s`,
-                    sideX,
-                    y,
-                    sideColor,
-                    fontSize
-                  );
-                  y += lineGap;
-                  drawHudText(
-                    ctx,
-                    `Flexion Complete! Straighten leg to extension target & hold ${fb.targetHoldDuration}s.`,
-                    sideX,
-                    y,
-                    "#ffffff",
-                    Math.round(fontSize * 0.85)
-                  );
-                  y += lineGap;
-                }
-              } else {
-                // Alternating pattern
-                const targetMove = fb.flexRepCount <= fb.extRepCount ? "Flexion" : "Extension";
-                drawHudText(
-                  ctx,
-                  `curr: ${Math.round(fb.currentAngle)}° (${romPct}% ROM) | Flex: ${fb.flexRepCount ?? 0}/${plannedTargetReps} | Ext: ${fb.extRepCount ?? 0}/${plannedTargetReps} | hold: ${fb.holdTime.toFixed(1)}s / ${fb.targetHoldDuration.toFixed(1)}s`,
-                  sideX,
-                  y,
-                  sideColor,
-                  fontSize
-                );
-                y += lineGap;
-                drawHudText(
-                  ctx,
-                  targetMove === "Flexion"
-                    ? `Next: Bend knee to flexion target & hold ${fb.targetHoldDuration}s. Return past 50% ROM to reset.`
-                    : `Next: Straighten leg to extension target & hold ${fb.targetHoldDuration}s. Return past 50% ROM to reset.`,
-                  sideX,
-                  y,
-                  "#ffffff",
-                  Math.round(fontSize * 0.85)
-                );
-                y += lineGap;
-              }
-            } else {
-              // Freestyle Sub-Mode
-              drawHudText(
-                ctx,
-                `curr: ${Math.round(fb.currentAngle)}° (${romPct}% ROM) | flex reps: ${fb.flexRepCount ?? 0} | ext reps: ${fb.extRepCount ?? 0} | hold: ${fb.holdTime.toFixed(1)}s / ${fb.targetHoldDuration.toFixed(1)}s`,
-                sideX,
-                y,
-                sideColor,
-                fontSize
-              );
-              y += lineGap;
-            }
-          }
-        } else {
-          drawHudText(
-            ctx,
-            `Can't see your ${tracker.injuredSide} leg clearly. Fit hip → toes in frame.`,
-            sideX,
-            y,
-            "#ffffff",
-            fontSize
-          );
-        }
-      }
+      ctx.save();
+      ctx.translate(width, 0);
+      ctx.scale(-1, 1);
+      drawTargetArcGauge(
+        ctx,
+        pose.normalizedLandmarks,
+        width,
+        height,
+        trackerRef.current.injuredSide,
+        fb.currentAngle,
+        fb.minAngle,
+        fb.maxAngle
+      );
+      ctx.restore();
     },
-    [state, trackingMode, trainerSubMode, plannedTargetReps, plannedPattern]
+    [state, trackingMode]
   );
 
   if (errorMessage) {
@@ -1084,31 +911,19 @@ export default function CalibrationFlow({
     );
   }
 
-  if (state === "session_end") {
-    const tracker = trackerRef.current;
-    const injMin = tracker.injuredSide === "left" ? minL.current : minR.current;
-    const injMax = tracker.injuredSide === "left" ? maxL.current : maxR.current;
-
-    // if no real recorded results, reset back to mode selection screen
-    if (injMin === null || injMax === null) {
-      resetSession();
-      return null;
-    }
-
-    const injRom = Math.max(0, injMax - injMin);
-
+  if (state === "session_end" && summarySnapshot) {
     return (
       <SessionSummary
-        injuredSide={tracker.injuredSide}
-        minAngle={Math.round(injMin)}
-        maxAngle={Math.round(injMax)}
-        rom={Math.round(injRom)}
-        bodyLeanMax={Math.round(sessionMaxLean.current)}
-        maxLoad={Math.round(sessionMaxLoad.current)}
-        flexReps={tracker.flexRepCount}
-        extReps={tracker.extRepCount}
-        hasWatchingData={hasWatchingDataRef.current}
-        hasTrainingData={hasTrainingDataRef.current}
+        injuredSide={summarySnapshot.injuredSide}
+        minAngle={summarySnapshot.minAngle}
+        maxAngle={summarySnapshot.maxAngle}
+        rom={summarySnapshot.rom}
+        bodyLeanMax={summarySnapshot.bodyLeanMax}
+        maxLoad={summarySnapshot.maxLoad}
+        flexReps={summarySnapshot.flexReps}
+        extReps={summarySnapshot.extReps}
+        hasWatchingData={summarySnapshot.hasWatchingData}
+        hasTrainingData={summarySnapshot.hasTrainingData}
         onNewSession={resetSession}
         onGoBack={() => setState(previousStateRef.current)}
       />
@@ -1120,13 +935,14 @@ export default function CalibrationFlow({
     state === "mode_select" ||
     state === "side_select" ||
     (state === "tracking" && trackingMode === "watcher");
+
   const filterSide: "left" | "right" | "all" =
     state === "manual_min_l" || state === "manual_max_l"
       ? "left"
       : state === "manual_min_r" || state === "manual_max_r"
         ? "right"
         : state === "tracking" && trackingMode === "trainer"
-          ? trackerRef.current.injuredSide
+          ? injuredSide
           : "all";
 
   const isActive =
@@ -1135,85 +951,272 @@ export default function CalibrationFlow({
     state.startsWith("manual_") ||
     state === "tracking";
 
-  return (
-    <div className="session-view-wrapper">
-      {showInfoPopup && (
-        <div className="modal-backdrop" onClick={() => setShowInfoPopup(false)}>
-          <div
-            className="glass-card planned-config-modal"
-            onClick={(e) => e.stopPropagation()}
-            style={{ position: "relative", textAlign: "left" }}
-          >
-            <button
-              onClick={() => setShowInfoPopup(false)}
-              style={{
-                position: "absolute",
-                top: "1.1rem",
-                right: "1.1rem",
-                background: "none",
-                border: "none",
-                color: "var(--text-secondary)",
-                fontSize: "1.2rem",
-                fontWeight: 600,
-                cursor: "pointer",
-                lineHeight: 1,
-                padding: "0.2rem 0.5rem",
-                borderRadius: "4px",
-              }}
-              aria-label="Close"
-            >
-              ✕
-            </button>
+  const canClickCamera =
+    state === "auto_calibrate" ||
+    state.startsWith("manual_") ||
+    state === "tracking_mode_select";
 
-            <h3
-              style={{
-                marginTop: 0,
-                marginBottom: "0.8rem",
-                fontSize: "1.15rem",
-                fontWeight: 600,
-                color: "var(--text-primary)",
-              }}
-            >
-              Movement Trainer Guide
-            </h3>
+  const sideColor = SIDE_COLORS[injuredSide];
+  const romPct =
+    hud.rom > 0 && hud.currentAngle !== null && hud.minAngle !== null
+      ? Math.max(0, Math.min(100, Math.round(((hud.currentAngle - hud.minAngle) / hud.rom) * 100)))
+      : 0;
+  const holdStr = (hud.holdTimeTenth / 10).toFixed(1);
+  const targetHoldStr = hud.targetHoldDuration.toFixed(1);
 
-            <div style={{ marginBottom: "1rem", fontSize: "0.88rem", color: "var(--text-secondary)", lineHeight: 1.5 }}>
-              <p style={{ margin: "0 0 0.5rem 0" }}>
-                <strong style={{ color: "var(--text-primary)" }}>flexion (flex)</strong> = knee bend
-              </p>
-              <p style={{ margin: "0 0 0.5rem 0" }}>
-                <strong style={{ color: "var(--text-primary)" }}>extension (ext)</strong> = leg straighten (50% ROM reset)
-              </p>
-              <p style={{ margin: 0 }}>
-                Return past 50% ROM to reset and count the next rep
-              </p>
-            </div>
-
-            <div
-              style={{
-                paddingTop: "0.8rem",
-                borderTop: "1px solid var(--border-subtle)",
-                fontSize: "0.85rem",
-                color: "#89429b",
-                fontWeight: 500,
-                lineHeight: 1.4,
-              }}
-            >
-              Proceed safely. Sit or use support as recommended by your physical therapist.
-            </div>
+  const renderHudOverlay = () => {
+    if (state === "auto_calibrate_countdown") {
+      return (
+        <div className="camera-hud-overlay">
+          <div className="hud-line hud-warn">
+            Face the camera · starting in {countdownRemaining}s
+          </div>
+          <div className="hud-subline">
+            Step back so both legs are clearly in view
           </div>
         </div>
-      )}
+      );
+    }
 
+    if (state === "auto_calibrate") {
+      const bothVisible = hud.leftVisible && hud.rightVisible;
+      return (
+        <div className="camera-hud-overlay">
+          <div className="hud-line">
+            {bothVisible
+              ? "Bend and straighten both legs through your full range"
+              : "Keep both legs in view and move through your full range"}
+          </div>
+          <div className="hud-metric-row">
+            <span className="hud-side-label">
+              <span className="hud-side-dot" style={{ backgroundColor: SIDE_COLORS.left }} />
+              <span>Left</span>
+            </span>
+            {hud.leftVisible && hud.leftAngle !== null ? (
+              <span>
+                {hud.leftAngle}°
+                {hud.minL !== null && hud.maxL !== null ? (
+                  <span className="hud-muted">
+                    {" "}
+                    · ROM {Math.max(0, hud.maxL - hud.minL)}° ({hud.minL}°–{hud.maxL}°)
+                  </span>
+                ) : (
+                  <span className="hud-muted"> · collecting range</span>
+                )}
+              </span>
+            ) : (
+              <span>--</span>
+            )}
+          </div>
+          <div className="hud-metric-row">
+            <span className="hud-side-label">
+              <span className="hud-side-dot" style={{ backgroundColor: SIDE_COLORS.right }} />
+              <span>Right</span>
+            </span>
+            {hud.rightVisible && hud.rightAngle !== null ? (
+              <span>
+                {hud.rightAngle}°
+                {hud.minR !== null && hud.maxR !== null ? (
+                  <span className="hud-muted">
+                    {" "}
+                    · ROM {Math.max(0, hud.maxR - hud.minR)}° ({hud.minR}°–{hud.maxR}°)
+                  </span>
+                ) : (
+                  <span className="hud-muted"> · collecting range</span>
+                )}
+              </span>
+            ) : (
+              <span>--</span>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    if (state.startsWith("manual_")) {
+      const isLeft = state === "manual_min_l" || state === "manual_max_l";
+      const isMin = state === "manual_min_l" || state === "manual_min_r";
+      const visible = isLeft ? hud.leftVisible : hud.rightVisible;
+      const angle = isLeft ? hud.leftAngle : hud.rightAngle;
+      const label = isLeft ? "Left" : "Right";
+      const dotColor = isLeft ? SIDE_COLORS.left : SIDE_COLORS.right;
+
+      const instruction = visible
+        ? isMin
+          ? `Straighten your ${label.toLowerCase()} leg sideways to the camera`
+          : `Bend your ${label.toLowerCase()} knee as far as comfortable`
+        : `Turn sideways and keep your ${label.toLowerCase()} leg in view`;
+
+      return (
+        <div className="camera-hud-overlay">
+          <div className="hud-line">{instruction}</div>
+          <div className="hud-metric-row">
+            <span className="hud-side-label">
+              <span className="hud-side-dot" style={{ backgroundColor: dotColor }} />
+              <span>{label} knee</span>
+            </span>
+            <span>{visible && angle !== null ? `${angle}°` : "--"}</span>
+          </div>
+        </div>
+      );
+    }
+
+    if (state === "tracking_mode_select") {
+      return (
+        <div className="camera-hud-overlay">
+          <div className="hud-line hud-accent">Calibration complete</div>
+          <div className="hud-subline">
+            Watcher [W] — monitors trunk lean and weight balance
+          </div>
+          <div className="hud-subline">
+            Trainer [T] — guides reps, holds, and target range
+          </div>
+        </div>
+      );
+    }
+
+    if (state === "tracking") {
+      const modeTitle =
+        trackingMode === "watcher" ? "Movement Watcher" : "Movement Trainer";
+      const trackingReady = hud.hasPose && hud.trackingOk && hud.currentAngle !== null;
+      const hasLeftCalib = hud.minL !== null && hud.maxL !== null;
+      const hasRightCalib = hud.minR !== null && hud.maxR !== null;
+
+      return (
+        <div className="camera-hud-overlay">
+          <div className="hud-title-row">
+            <span>{modeTitle}</span>
+            <span className="hud-side-label hud-muted" style={{ fontSize: "0.85em" }}>
+              <span className="hud-side-dot" style={{ backgroundColor: sideColor }} />
+              {injuredSide} leg
+            </span>
+          </div>
+
+          {(hasLeftCalib || hasRightCalib) && (
+            <div className="hud-metric-row hud-subline">
+              {hasLeftCalib && (
+                <span className="hud-side-label">
+                  <span className="hud-side-dot" style={{ backgroundColor: SIDE_COLORS.left }} />
+                  <span>
+                    Left min {hud.minL}° · max {hud.maxL}°
+                  </span>
+                </span>
+              )}
+              {hasRightCalib && (
+                <span className="hud-side-label">
+                  <span className="hud-side-dot" style={{ backgroundColor: SIDE_COLORS.right }} />
+                  <span>
+                    Right min {hud.minR}° · max {hud.maxR}°
+                  </span>
+                </span>
+              )}
+            </div>
+          )}
+
+          {!trackingReady ? (
+            <div className="hud-subline">
+              Keep your {injuredSide} leg clearly in view
+            </div>
+          ) : trackingMode === "watcher" ? (
+            <>
+              <div
+                className="hud-line"
+                style={{ color: hud.isViolated ? "#89429b" : "#ffffff" }}
+              >
+                Knee: {hud.currentAngle}°{" "}
+                <span className="hud-muted">({romPct}% ROM)</span>
+              </div>
+              {hud.torsoVisible ? (
+                <>
+                  <div className="hud-line" style={{ color: "#fde047" }}>
+                    Balance: {hud.injuredLoad}% injured · {hud.healthyLoad}% healthy
+                  </div>
+                  <div className="hud-line" style={{ color: hud.leanColor }}>
+                    {hud.leanText}
+                  </div>
+                </>
+              ) : (
+                <div className="hud-subline hud-warn">
+                  Keep torso in view for balance and trunk lean
+                </div>
+              )}
+            </>
+          ) : (
+            <>
+              {!hud.isSideAligned && (
+                <div className="hud-line hud-accent">
+                  Turn sideways to the camera
+                </div>
+              )}
+
+              {trainerSubMode === "planned" ? (
+                hud.flexRepCount >= plannedTargetReps &&
+                hud.extRepCount >= plannedTargetReps ? (
+                  <div className="hud-line" style={{ color: "#4ade80" }}>
+                    Routine complete ({plannedTargetReps} flex + {plannedTargetReps} ext)
+                  </div>
+                ) : plannedPattern === "sequential" ? (
+                  hud.flexRepCount < plannedTargetReps ? (
+                    <>
+                      <div className="hud-line">
+                        {hud.currentAngle}° ({romPct}% ROM) · Flexion {hud.flexRepCount}/{plannedTargetReps} · Hold {holdStr}s / {targetHoldStr}s
+                      </div>
+                      <div className="hud-subline">
+                        Bend knee to target, hold {targetHoldStr}s, then return halfway
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="hud-line">
+                        {hud.currentAngle}° ({romPct}% ROM) · Extension {hud.extRepCount}/{plannedTargetReps} · Hold {holdStr}s / {targetHoldStr}s
+                      </div>
+                      <div className="hud-subline">
+                        Straighten leg to target, hold {targetHoldStr}s, then return halfway
+                      </div>
+                    </>
+                  )
+                ) : (
+                  <>
+                    <div className="hud-line">
+                      {hud.currentAngle}° ({romPct}% ROM) · Flex {hud.flexRepCount}/{plannedTargetReps} · Ext {hud.extRepCount}/{plannedTargetReps} · Hold {holdStr}s / {targetHoldStr}s
+                    </div>
+                    <div className="hud-subline">
+                      Next:{" "}
+                      {hud.flexRepCount <= hud.extRepCount
+                        ? "bend knee"
+                        : "straighten leg"}{" "}
+                      to target and hold {targetHoldStr}s
+                    </div>
+                  </>
+                )
+              ) : (
+                <div className="hud-line">
+                  {hud.currentAngle}° ({romPct}% ROM) · Flex {hud.flexRepCount} · Ext {hud.extRepCount} · Hold {holdStr}s / {targetHoldStr}s
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      );
+    }
+
+    return null;
+  };
+
+  return (
+    <div className="session-view-wrapper">
       <CameraView
-        engine={engineRef.current}
+        engineRef={engineRef}
         isFrontal={isFrontal}
         filterSide={filterSide}
         isActive={isActive}
+        canClick={canClickCamera}
         onFrame={onFrame}
         renderHud={renderHud}
         onCanvasClick={handleLockOrAdvance}
-      />
+      >
+        {renderHudOverlay()}
+      </CameraView>
 
       {/* on-screen action bar for reliable peripheral & touch control */}
       <div className="session-controls glass-card">
@@ -1228,7 +1231,7 @@ export default function CalibrationFlow({
             <button
               id="side-left-btn"
               className="btn btn-primary"
-              style={{ backgroundColor: "#AC3834", borderColor: "#AC3834" }}
+              style={{ backgroundColor: SIDE_COLORS.left, borderColor: SIDE_COLORS.left }}
               onClick={() => handleSideChosen("left")}
             >
               Left Leg [L]
@@ -1236,7 +1239,7 @@ export default function CalibrationFlow({
             <button
               id="side-right-btn"
               className="btn btn-primary"
-              style={{ backgroundColor: "#4292C6", borderColor: "#4292C6" }}
+              style={{ backgroundColor: SIDE_COLORS.right, borderColor: SIDE_COLORS.right }}
               onClick={() => handleSideChosen("right")}
             >
               Right Leg [R]
@@ -1284,6 +1287,12 @@ export default function CalibrationFlow({
               id="lock-calib-btn"
               className="btn btn-primary"
               onClick={handleLockOrAdvance}
+              disabled={!canLockCalib}
+              title={
+                canLockCalib
+                  ? "Lock range and continue"
+                  : "Move both legs in view to capture range"
+              }
             >
               Lock Range [Space / Click]
             </button>
@@ -1309,6 +1318,12 @@ export default function CalibrationFlow({
               id="manual-next-btn"
               className="btn btn-primary"
               onClick={handleLockOrAdvance}
+              disabled={!canLockCalib}
+              title={
+                canLockCalib
+                  ? "Lock angle and continue"
+                  : "Keep the target leg steady in view to capture"
+              }
             >
               Lock Angle [Space / Click]
             </button>
@@ -1333,30 +1348,21 @@ export default function CalibrationFlow({
             <button
               id="mode-watcher-btn"
               className="btn btn-primary"
-              onClick={() => {
-                setTrackingMode("watcher");
-                setState("tracking");
-              }}
+              onClick={() => enterTracking("watcher")}
             >
               Movement Watcher [W]
             </button>
             <button
               id="mode-trainer-btn"
               className="btn btn-secondary"
-              onClick={() => {
-                setTrackingMode("trainer");
-                setState("tracking");
-              }}
+              onClick={() => enterTracking("trainer")}
             >
               Movement Trainer [T]
             </button>
             <button
               id="goto-summary-btn"
               className="btn btn-secondary"
-              onClick={() => {
-                previousStateRef.current = "tracking_mode_select";
-                setState("session_end");
-              }}
+              onClick={() => openSummary("tracking_mode_select")}
             >
               Summary [S]
             </button>
@@ -1371,9 +1377,9 @@ export default function CalibrationFlow({
                   <button
                     id="configure-planned-btn"
                     className="btn btn-secondary"
-                    onClick={() => setShowPlannedModal(true)}
+                    onClick={() => openPlannedModal(false)}
                   >
-                    Configure ({plannedTargetReps} reps @ {trackerRef.current.targetHoldDuration}s)
+                    Configure ({plannedTargetReps} reps @ {targetHoldDuration}s)
                   </button>
                 )}
                 <button
@@ -1381,7 +1387,7 @@ export default function CalibrationFlow({
                   className="btn btn-secondary"
                   onClick={() => {
                     if (trainerSubMode === "freestyle") {
-                      setShowPlannedModal(true);
+                      openPlannedModal(false);
                     } else {
                       setTrainerSubMode("freestyle");
                     }
@@ -1395,16 +1401,16 @@ export default function CalibrationFlow({
             <button
               id="switch-mode-btn"
               className="btn btn-secondary"
-              onClick={() => {
-                setTrackingMode((prev) => (prev === "watcher" ? "trainer" : "watcher"));
-              }}
+              onClick={() =>
+                enterTracking(trackingMode === "watcher" ? "trainer" : "watcher")
+              }
             >
               {trackingMode === "watcher" ? "Switch to Training [T]" : "Switch to Watching [W]"}
             </button>
             <button
               id="recalibrate-btn"
               className="btn btn-secondary"
-              onClick={() => setShowRecalibrateModal(true)}
+              onClick={openRecalibrateModal}
               title="Recalibrate session [Q]"
             >
               Recalibrate [Q]
@@ -1412,184 +1418,243 @@ export default function CalibrationFlow({
             <button
               id="end-session-btn"
               className="btn btn-primary"
-              onClick={() => {
-                const tracker = trackerRef.current;
-                const injMin = tracker.injuredSide === "left" ? minL.current : minR.current;
-                const injMax = tracker.injuredSide === "left" ? maxL.current : maxR.current;
-                if (injMin !== null && injMax !== null) {
-                  previousStateRef.current = "tracking";
-                  setState("session_end");
-                } else {
-                  resetSession();
-                }
-              }}
+              onClick={() => openSummary("tracking")}
             >
               Summary [S]
             </button>
           </div>
         )}
-
-        {showRecalibrateModal && (
-          <div className="modal-backdrop" onClick={() => setShowRecalibrateModal(false)}>
-            <div className="glass-card confirm-modal" onClick={(e) => e.stopPropagation()}>
-              <h3 style={{ margin: "0 0 1rem 0", fontSize: "0.95rem", fontWeight: 500, color: "var(--text-primary)", textAlign: "center" }}>
-                Recalibrate? <span style={{ color: "var(--text-muted)", fontWeight: 400 }}>({recalibrateCountdown}s)</span>
-              </h3>
-              <div style={{ display: "flex", gap: "0.75rem", justifyContent: "center" }}>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => {
-                    setShowRecalibrateModal(false);
-                    resetSession();
-                  }}
-                >
-                  Yes [Q]
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => setShowRecalibrateModal(false)}
-                >
-                  No [Esc]
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {showPlannedModal && (
-          <div className="modal-backdrop">
-            <div className="glass-card planned-config-modal">
-              <h3 style={{ marginTop: 0, marginBottom: "0.5rem", fontSize: "1.15rem", fontWeight: 600, color: isTrainingCompleteModal ? "var(--success)" : "var(--text-primary)" }}>
-                {isTrainingCompleteModal ? "Congratulations! Training complete." : "Configure Training Plan"}
-              </h3>
-
-              {isTrainingCompleteModal && (
-                <p style={{ fontSize: "0.88rem", color: "var(--text-secondary)", marginBottom: "1.25rem" }}>
-                  You completed your set! Adjust your parameters below to start another routine.
-                </p>
-              )}
-
-              {plannedInputError && (
-                <p className="error-text" style={{ marginBottom: "1rem", color: "var(--danger)", fontSize: "0.88rem" }}>
-                  {plannedInputError}
-                </p>
-              )}
-
-              <div style={{ marginBottom: "1.25rem", textAlign: "left" }}>
-                <label style={{ display: "block", marginBottom: "0.4rem", fontSize: "0.88rem", color: "var(--text-secondary)" }}>
-                  Movement Order:
-                </label>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.6rem" }}>
-                  <button
-                    type="button"
-                    className={`btn ${plannedPattern === "sequential" ? "btn-primary" : "btn-secondary"}`}
-                    onClick={() => setPlannedPattern("sequential")}
-                    style={{ fontSize: "0.82rem", padding: "0.55rem 0.4rem", width: "100%", justifyContent: "center" }}
-                  >
-                    Flexion then Extension
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn ${plannedPattern === "alternating" ? "btn-primary" : "btn-secondary"}`}
-                    onClick={() => setPlannedPattern("alternating")}
-                    style={{ fontSize: "0.82rem", padding: "0.55rem 0.4rem", width: "100%", justifyContent: "center" }}
-                  >
-                    Alternating
-                  </button>
-                </div>
-              </div>
-
-              <div style={{ marginBottom: "1.25rem", textAlign: "left" }}>
-                <label style={{ display: "block", marginBottom: "0.4rem", fontSize: "0.88rem", color: "var(--text-secondary)" }}>
-                  Target Reps per Movement:
-                </label>
-                <input
-                  type="number"
-                  min="1"
-                  max="99"
-                  step="1"
-                  style={{
-                    width: "100%",
-                    padding: "0.6rem 0.8rem",
-                    borderRadius: "6px",
-                    border: "1px solid var(--border-subtle)",
-                    background: "var(--bg-primary)",
-                    color: "var(--text-primary)",
-                    fontSize: "0.95rem",
-                  }}
-                  value={plannedRepInput}
-                  onChange={(e) => setPlannedRepInput(e.target.value)}
-                />
-              </div>
-
-              <div style={{ marginBottom: "1.75rem", textAlign: "left" }}>
-                <label style={{ display: "block", marginBottom: "0.4rem", fontSize: "0.88rem", color: "var(--text-secondary)" }}>
-                  Hold Duration per Rep (seconds):
-                </label>
-                <input
-                  type="number"
-                  min="0.1"
-                  max="30"
-                  step="0.1"
-                  style={{
-                    width: "100%",
-                    padding: "0.6rem 0.8rem",
-                    borderRadius: "6px",
-                    border: "1px solid var(--border-subtle)",
-                    background: "var(--bg-primary)",
-                    color: "var(--text-primary)",
-                    fontSize: "0.95rem",
-                  }}
-                  value={plannedDurationInput}
-                  onChange={(e) => setPlannedDurationInput(e.target.value)}
-                />
-              </div>
-
-              <div style={{ display: "flex", gap: "0.75rem", justifyContent: "flex-end" }}>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => {
-                    setShowPlannedModal(false);
-                    setPlannedInputError(null);
-                  }}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={handleSavePlannedConfig}
-                >
-                  Start Planned Routine
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Render internal shortcuts modal only if not managed externally */}
-        {externalShortcutsOpen === undefined && internalShortcutsOpen && (
-          <ShortcutsModal onClose={handleCloseShortcuts} />
-        )}
-
-        {state === "mode_select" && !isShortcutsOpen && (
-          <ModeSelectModal
-            onSelectAuto={startAutoCalib}
-            onSelectManual={startManualCalib}
-            onOpenShortcuts={handleOpenShortcuts}
-          />
-        )}
-
-        {state === "side_select" && !isShortcutsOpen && (
-          <SideSelectModal
-            onSelectSide={handleSideChosen}
-            onBack={() => setState("mode_select")}
-          />
-        )}
       </div>
+
+      {showInfoPopup && (
+        <div className="modal-backdrop" onClick={() => setShowInfoPopup(false)}>
+          <div
+            className="glass-card planned-config-modal"
+            onClick={(e) => e.stopPropagation()}
+            style={{ position: "relative", textAlign: "left" }}
+          >
+            <button
+              onClick={() => setShowInfoPopup(false)}
+              style={{
+                position: "absolute",
+                top: "1.1rem",
+                right: "1.1rem",
+                background: "none",
+                border: "none",
+                color: "var(--text-secondary)",
+                fontSize: "1.2rem",
+                fontWeight: 600,
+                cursor: "pointer",
+                lineHeight: 1,
+                padding: "0.2rem 0.5rem",
+                borderRadius: "4px",
+              }}
+              aria-label="Close"
+            >
+              ✕
+            </button>
+
+            <h3
+              style={{
+                marginTop: 0,
+                marginBottom: "0.8rem",
+                fontSize: "1.15rem",
+                fontWeight: 600,
+                color: "var(--text-primary)",
+              }}
+            >
+              Movement Trainer Guide
+            </h3>
+
+            <div style={{ marginBottom: "1rem", fontSize: "0.88rem", color: "var(--text-secondary)", lineHeight: 1.5 }}>
+              <p style={{ margin: "0 0 0.5rem 0" }}>
+                <strong style={{ color: "var(--text-primary)" }}>Flexion</strong> — bend knee to target
+              </p>
+              <p style={{ margin: "0 0 0.5rem 0" }}>
+                <strong style={{ color: "var(--text-primary)" }}>Extension</strong> — straighten leg to target
+              </p>
+              <p style={{ margin: 0 }}>
+                Return past 50% of your range between reps to reset and count the next one.
+              </p>
+            </div>
+
+            <div
+              style={{
+                paddingTop: "0.8rem",
+                borderTop: "1px solid var(--border-subtle)",
+                fontSize: "0.85rem",
+                color: "#89429b",
+                fontWeight: 500,
+                lineHeight: 1.4,
+              }}
+            >
+              Proceed safely. Sit or use support as recommended by your physical therapist.
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showRecalibrateModal && (
+        <div className="modal-backdrop" onClick={() => setShowRecalibrateModal(false)}>
+          <div className="glass-card confirm-modal" onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ margin: "0 0 1rem 0", fontSize: "0.95rem", fontWeight: 500, color: "var(--text-primary)", textAlign: "center" }}>
+              Recalibrate? <span style={{ color: "var(--text-muted)", fontWeight: 400 }}>({recalibrateCountdown}s)</span>
+            </h3>
+            <div style={{ display: "flex", gap: "0.75rem", justifyContent: "center" }}>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  setShowRecalibrateModal(false);
+                  resetSession();
+                }}
+              >
+                Yes [Q]
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setShowRecalibrateModal(false)}
+              >
+                No [Esc]
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showPlannedModal && (
+        <div className="modal-backdrop">
+          <div className="glass-card planned-config-modal">
+            <h3 style={{ marginTop: 0, marginBottom: "0.5rem", fontSize: "1.15rem", fontWeight: 600, color: isTrainingCompleteModal ? "var(--success)" : "var(--text-primary)" }}>
+              {isTrainingCompleteModal ? "Congratulations! Training complete." : "Configure Training Plan"}
+            </h3>
+
+            {isTrainingCompleteModal && (
+              <p style={{ fontSize: "0.88rem", color: "var(--text-secondary)", marginBottom: "1.25rem" }}>
+                You completed your set! Adjust your parameters below to start another routine.
+              </p>
+            )}
+
+            {plannedInputError && (
+              <p className="error-text" style={{ marginBottom: "1rem", color: "var(--danger)", fontSize: "0.88rem" }}>
+                {plannedInputError}
+              </p>
+            )}
+
+            <div style={{ marginBottom: "1.25rem", textAlign: "left" }}>
+              <label style={{ display: "block", marginBottom: "0.4rem", fontSize: "0.88rem", color: "var(--text-secondary)" }}>
+                Movement Order:
+              </label>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.6rem" }}>
+                <button
+                  type="button"
+                  className={`btn ${plannedPattern === "sequential" ? "btn-primary" : "btn-secondary"}`}
+                  onClick={() => setPlannedPattern("sequential")}
+                  style={{ fontSize: "0.82rem", padding: "0.55rem 0.4rem", width: "100%", justifyContent: "center" }}
+                >
+                  Flexion then Extension
+                </button>
+                <button
+                  type="button"
+                  className={`btn ${plannedPattern === "alternating" ? "btn-primary" : "btn-secondary"}`}
+                  onClick={() => setPlannedPattern("alternating")}
+                  style={{ fontSize: "0.82rem", padding: "0.55rem 0.4rem", width: "100%", justifyContent: "center" }}
+                >
+                  Alternating
+                </button>
+              </div>
+            </div>
+
+            <div style={{ marginBottom: "1.25rem", textAlign: "left" }}>
+              <label style={{ display: "block", marginBottom: "0.4rem", fontSize: "0.88rem", color: "var(--text-secondary)" }}>
+                Target Reps per Movement:
+              </label>
+              <input
+                type="number"
+                min="1"
+                max="99"
+                step="1"
+                style={{
+                  width: "100%",
+                  padding: "0.6rem 0.8rem",
+                  borderRadius: "6px",
+                  border: "1px solid var(--border-subtle)",
+                  background: "var(--bg-primary)",
+                  color: "var(--text-primary)",
+                  fontSize: "0.95rem",
+                }}
+                value={plannedRepInput}
+                onChange={(e) => setPlannedRepInput(e.target.value)}
+              />
+            </div>
+
+            <div style={{ marginBottom: "1.75rem", textAlign: "left" }}>
+              <label style={{ display: "block", marginBottom: "0.4rem", fontSize: "0.88rem", color: "var(--text-secondary)" }}>
+                Hold Duration per Rep (seconds):
+              </label>
+              <input
+                type="number"
+                min="0.1"
+                max="30"
+                step="0.1"
+                style={{
+                  width: "100%",
+                  padding: "0.6rem 0.8rem",
+                  borderRadius: "6px",
+                  border: "1px solid var(--border-subtle)",
+                  background: "var(--bg-primary)",
+                  color: "var(--text-primary)",
+                  fontSize: "0.95rem",
+                }}
+                value={plannedDurationInput}
+                onChange={(e) => setPlannedDurationInput(e.target.value)}
+              />
+            </div>
+
+            <div style={{ display: "flex", gap: "0.75rem", justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => {
+                  setShowPlannedModal(false);
+                  setIsTrainingCompleteModal(false);
+                  setPlannedInputError(null);
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={handleSavePlannedConfig}
+              >
+                Start Planned Routine
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Render internal shortcuts modal only if not managed externally */}
+      {externalShortcutsOpen === undefined && internalShortcutsOpen && (
+        <ShortcutsModal onClose={handleCloseShortcuts} />
+      )}
+
+      {state === "mode_select" && !isShortcutsOpen && (
+        <ModeSelectModal
+          onSelectAuto={startAutoCalib}
+          onSelectManual={startManualCalib}
+          onOpenShortcuts={handleOpenShortcuts}
+        />
+      )}
+
+      {state === "side_select" && !isShortcutsOpen && (
+        <SideSelectModal
+          onSelectSide={handleSideChosen}
+          onBack={() => setState("mode_select")}
+        />
+      )}
     </div>
   );
 }

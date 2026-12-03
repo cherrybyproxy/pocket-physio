@@ -1,15 +1,16 @@
 // core component: acquires webcam, runs MediaPipe PoseLandmarker continuously on GPU,
 // and renders the smoothed skeleton overlay + hud on canvas stacked on top of video.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
 import type { PoseEngine, PoseState } from "../engine/poseEngine";
 import { drawSkeleton, drawFrontalDiagnostics } from "../engine/drawUtils";
 
 interface CameraViewProps {
-  engine: PoseEngine;
+  engineRef: RefObject<PoseEngine>;
   isFrontal?: boolean;
   filterSide?: "left" | "right" | "all";
   isActive?: boolean;
+  canClick?: boolean;
   onFrame?: (state: PoseState | null) => void;
   renderHud?: (
     ctx: CanvasRenderingContext2D,
@@ -22,10 +23,11 @@ interface CameraViewProps {
 }
 
 export default function CameraView({
-  engine,
+  engineRef,
   isFrontal,
   filterSide,
   isActive,
+  canClick,
   onFrame,
   renderHud,
   onCanvasClick,
@@ -36,26 +38,24 @@ export default function CameraView({
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [modelReady, setModelReady] = useState(false);
   const [metrics, setMetrics] = useState({ inferMs: 0, fps: 0 });
+  const [camAspect, setCamAspect] = useState<number>(16 / 9);
 
   const latestPoseStateRef = useRef<PoseState | null>(null);
   const fpsCountRef = useRef(0);
-  const fpsLastSampleRef = useRef(performance.now());
+  const fpsLastSampleRef = useRef(0);
 
   // keep callback refs fresh so the continuous RAF loop never drops frames
   const onFrameRef = useRef(onFrame);
-  onFrameRef.current = onFrame;
-
   const renderHudRef = useRef(renderHud);
-  renderHudRef.current = renderHud;
-
-  const engineRef = useRef(engine);
-  engineRef.current = engine;
-
   const isFrontalRef = useRef(isFrontal);
-  isFrontalRef.current = isFrontal;
-
   const filterSideRef = useRef(filterSide);
-  filterSideRef.current = filterSide;
+
+  useEffect(() => {
+    onFrameRef.current = onFrame;
+    renderHudRef.current = renderHud;
+    isFrontalRef.current = isFrontal;
+    filterSideRef.current = filterSide;
+  });
 
   // initialize MediaPipe PoseLandmarker model
   useEffect(() => {
@@ -77,7 +77,7 @@ export default function CameraView({
     return () => {
       isCancelled = true;
     };
-  }, []);
+  }, [engineRef]);
 
   // start webcam stream
   useEffect(() => {
@@ -121,6 +121,8 @@ export default function CameraView({
     let isRunning = true;
     let animId = 0;
     let lastTime = -1;
+    fpsLastSampleRef.current = performance.now();
+    fpsCountRef.current = 0;
 
     function renderLoop() {
       if (!isRunning) return;
@@ -135,13 +137,14 @@ export default function CameraView({
         video.videoWidth > 0 &&
         video.videoHeight > 0
       ) {
-        // sync canvas internal buffer dimensions to video resolution
+        // sync canvas internal buffer dimensions and container aspect ratio to webcam stream
         if (
           canvas.width !== video.videoWidth ||
           canvas.height !== video.videoHeight
         ) {
           canvas.width = video.videoWidth;
           canvas.height = video.videoHeight;
+          setCamAspect(video.videoWidth / video.videoHeight);
         }
 
         const ctx = canvas.getContext("2d");
@@ -231,7 +234,7 @@ export default function CameraView({
       isRunning = false;
       cancelAnimationFrame(animId);
     };
-  }, [modelReady]);
+  }, [modelReady, engineRef]);
 
   if (cameraError) {
     return (
@@ -249,14 +252,18 @@ export default function CameraView({
     );
   }
 
+  const containerStyle = {
+    "--cam-aspect": String(camAspect),
+  } as CSSProperties;
+
   return (
     <div
-      className={`camera-container ${isActive ? "active-session" : ""}`}
-      onClick={onCanvasClick}
-      role="button"
-      tabIndex={isActive ? 0 : -1}
-      title={isActive ? "Click to lock calibration or advance step" : "Pocket Physio Camera"}
-      style={{ position: "relative" }}
+      className={`camera-container ${isActive ? "active-session" : ""} ${canClick ? "can-click" : ""}`}
+      onClick={canClick ? onCanvasClick : undefined}
+      role={canClick ? "button" : undefined}
+      tabIndex={canClick ? 0 : -1}
+      title={canClick ? "Click to lock calibration or advance" : "Pocket Physio Camera"}
+      style={containerStyle}
     >
       <video
         ref={videoRef}
@@ -269,45 +276,13 @@ export default function CameraView({
       />
 
       {/* Model status badge */}
-      <div
-        className="fallback-hud-badge"
-        style={{
-          position: "absolute",
-          top: "14px",
-          right: "14px",
-          padding: "5px 12px",
-          borderRadius: "6px",
-          fontSize: "0.76rem",
-          fontWeight: 500,
-          letterSpacing: "0.01em",
-          fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
-          display: "flex",
-          alignItems: "center",
-          gap: "7px",
-          backdropFilter: "blur(12px)",
-          WebkitBackdropFilter: "blur(12px)",
-          background: "rgba(18, 18, 24, 0.72)",
-          border: "1px solid rgba(255, 255, 255, 0.12)",
-          color: "rgba(255, 255, 255, 0.88)",
-          boxShadow: "0 4px 16px rgba(0, 0, 0, 0.25)",
-          zIndex: 10,
-        }}
-      >
+      <div className="fallback-hud-badge">
         <span
-          style={{
-            width: "7px",
-            height: "7px",
-            borderRadius: "50%",
-            backgroundColor: modelReady ? "#22c55e" : "#f59e0b",
-            display: "inline-block",
-            boxShadow: modelReady
-              ? "0 0 6px rgba(34, 197, 94, 0.6)"
-              : "0 0 6px rgba(245, 158, 11, 0.6)",
-          }}
+          className={`status-dot ${modelReady ? "ready" : "loading"}`}
         />
         {modelReady
           ? metrics.fps > 0
-            ? `MediaPipe 3D GPU (${metrics.inferMs}ms · ${metrics.fps} FPS)`
+            ? `MediaPipe 3D GPU (${Math.round(metrics.inferMs)}ms · ${metrics.fps} FPS)`
             : "MediaPipe 3D GPU"
           : "Loading Model..."}
       </div>

@@ -144,30 +144,6 @@ export function drawSkeleton(
   ctx.restore();
 }
 
-export function drawHudText(
-  ctx: CanvasRenderingContext2D,
-  text: string,
-  x: number,
-  y: number,
-  color: string = "#ffffff",
-  fontSize: number = 18
-): void {
-  ctx.save();
-  ctx.font = `600 ${fontSize}px 'Inter', system-ui, -apple-system, sans-serif`;
-  ctx.textBaseline = "top";
-
-  // clean subtle background shadow for contrast
-  ctx.shadowColor = "rgba(0, 0, 0, 0.85)";
-  ctx.shadowBlur = 4;
-  ctx.shadowOffsetX = 1;
-  ctx.shadowOffsetY = 1;
-
-  ctx.fillStyle = color;
-  ctx.fillText(text, x, y);
-
-  ctx.restore();
-}
-
 // draw real-time dynamic target ROM arc gauge overlay directly on the active knee joint
 export function drawTargetArcGauge(
   ctx: CanvasRenderingContext2D,
